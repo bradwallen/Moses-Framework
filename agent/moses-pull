@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+# moses-pull — MF8: bring the operator's pushed changes into the tree Moses runs from, and restart what runs it.
+#
+# Runs AS moses (moses-pull.path fires when operator pushes to from-operator.git; moses-pull.timer is the
+# fallback). The operator's account cannot touch moses's tree, so this is the only way the operator's work goes live.
+#
+# ONE WAY: operator's code runs as moses (operator is trusted by moses), never the reverse. What moses merged is
+# pushed to from-moses.git, where operator's sessions merge it deliberately, after reading it.
+#
+# Fails SAFE and LOUD: a dirty tree or a conflicting merge stops with the live tree unchanged; a restart
+# that leaves a unit down rolls the tree back to the commit that was running and restarts again. Each of
+# those posts in the alarm channel; a clean pull is only written to the journal and pull.json.
+set -uo pipefail
+. "$(dirname "$(readlink -f "$0")")/lib/moses-env.sh"
+
+SRC=${MOSES_PULL_TREE:-$MOSES_ROOT}
+STATE=${MOSES_STATE:-$MOSES_HOME/.local/state/moses}
+UNITS=(${MOSES_PULL_UNITS:-moses moses-mcp moses-mcp-public moses-dashboard})
+CHANNEL=${MOSES_ALARM_CHANNEL:-}
+SETTLE=${MOSES_PULL_SETTLE:-15}
+mkdir -p "$STATE" 2>/dev/null
+
+# record <ok|stopped|rolled-back|deferred> <message> [rejected-sha]
+# The rejected commit is REMEMBERED across other stops (a dirty tree, a failed fetch) and forgotten only
+# when a new one is rejected or a pull succeeds (review: any stop without a sha wiped it, and the broken
+# commit was merged and restarted again). "deferred" keeps when the waiting started.
+record() {
+    python3 - "$STATE/pull.json" "$1" "$2" "${3:-}" <<'PY'
+import json, os, sys, time
+path, status, msg, rejected = sys.argv[1:]
+try:
+    old = json.load(open(path))
+except Exception:
+    old = {}
+if not rejected and status != "ok":
+    rejected = old.get("rejected", "")
+out = {"status": status, "message": msg, "rejected": rejected, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+if status == "deferred":
+    out["deferred_since"] = old.get("deferred_since") or time.time()
+    out["deferral_alarmed"] = old.get("deferral_alarmed", False)
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(out, f)
+os.chmod(tmp, 0o640); os.replace(tmp, path)
+PY
+}
+
+# busy: is Builder, Reviewer or a Claude session running as this account? Asked of the kernel by what each
+# process RUNS: Claude Code's processes are named after their version (2.1.317-…), so a name match never
+# fired (review). A Claude binary lives under ~/.local/share/claude; Builder's runners are named in argv.
+busy() {
+    python3 - "$HOME/.local/share/claude/" "$$" <<'PY'
+import os, sys
+claude_dir, me = os.path.realpath(sys.argv[1]) + "/", sys.argv[2]
+uid = os.getuid()
+for p in os.listdir("/proc"):
+    if not p.isdigit() or p == me:
+        continue
+    try:
+        if os.stat(f"/proc/{p}").st_uid != uid:
+            continue
+        argv = open(f"/proc/{p}/cmdline", "rb").read().split(b"\0")
+        exe = os.path.realpath(f"/proc/{p}/exe")
+    except OSError:
+        continue
+    if exe.startswith(claude_dir) or any(os.path.basename(a.decode(errors="replace")) in
+                                         ("builder-run", "reviewer-run", "builder-land") for a in argv[:2]):
+        print(p); sys.exit(0)
+sys.exit(1)
+PY
+}
+
+alarm() {
+    echo "moses-pull: $1" >&2
+    [ -n "$CHANNEL" ] || return 0
+    local _xt=0; case $- in *x*) _xt=1; set +x ;; esac   # never trace the token (see moses-inbox)
+    set -a; . "$MOSES_CONFIG_DIR/slack.env" 2>/dev/null; set +a
+    python3 - "$CHANNEL" "$1" <<'PY'
+import json, os, sys, urllib.request
+chan, text = sys.argv[1], sys.argv[2]
+req = urllib.request.Request("https://slack.com/api/chat.postMessage",
+    data=json.dumps({"channel": chan, "text": text, "username": "Moses", "icon_emoji": ":scroll:",
+                     "unfurl_links": False}).encode(),
+    headers={"Authorization": f"Bearer {os.environ.get('SLACK_BOT_TOKEN','')}",
+             "Content-Type": "application/json; charset=utf-8"})
+try:
+    json.load(urllib.request.urlopen(req, timeout=20))
+except Exception as e:
+    print(f"error:{type(e).__name__}", file=sys.stderr)
+PY
+    [ "$_xt" = 1 ] && set -x
+    return 0
+}
+
+# stop <message> [sha]: say it once. With a sha, that commit of the operator's is remembered as rejected and not
+# retried until he pushes something new (review: the timer re-merged and re-restarted every 15 minutes).
+# The alarm is said ONCE per distinct stop: the same stop on the next run (every 15 minutes) goes only to the
+# journal and pull.json. 2026-11-09: a dirty tree posted the same line every 16 minutes all afternoon.
+stop() {
+    local said
+    said=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("status","")+"|"+d.get("message",""))' "$STATE/pull.json" 2>/dev/null)
+    record stopped "$1" "${2:-}"
+    if [ "$said" = "stopped|$1" ]; then echo "moses-pull: still stopped (already said): $1" >&2
+    else alarm ":warning: I couldn't take your latest Moses changes live: $1"; fi
+    exit 1
+}
+
+cd "$SRC" || stop "my tree at $SRC is missing."
+
+# units.json: the user units this account has, by content. The operator's drift check compares the repo
+# against it, since it cannot read this home (MF8). Written on every run, busy or not; it never stops a pull.
+python3 - "$HOME/.config/systemd/user" "$STATE/units.json" <<'PY' || echo "moses-pull: could not write units.json" >&2
+import hashlib, json, os, pwd, sys, time
+d, out = sys.argv[1:]
+units = {}
+for n in (sorted(os.listdir(d)) if os.path.isdir(d) else []):
+    p = os.path.join(d, n)
+    if n.endswith((".service", ".timer", ".path")) and os.path.isfile(p):
+        with open(p, "rb") as f:
+            units[n] = hashlib.sha256(f.read()).hexdigest()
+doc = {"written": time.time(), "account": pwd.getpwuid(os.getuid()).pw_name, "units": units}
+tmp = out + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(doc, f)
+os.chmod(tmp, 0o640); os.replace(tmp, out)
+PY
+
+# pyenvs.json: the Python packages installed in this account's venvs, for the operator's weekly
+# vulnerability check (it cannot read this home either). Names and versions only, from each METADATA.
+python3 - "$STATE/pyenvs.json" ${MOSES_PULL_VENVS:-"$HOME/moses-venv" "$SRC/mcp/venv"} <<'PY' || echo "moses-pull: could not write pyenvs.json" >&2
+import glob, json, os, pwd, re, sys, time
+out, venvs = sys.argv[1], sys.argv[2:]
+doc = {"written": time.time(), "account": pwd.getpwuid(os.getuid()).pw_name, "venvs": {}}
+for v in venvs:
+    if not os.path.isfile(os.path.join(v, "pyvenv.cfg")):
+        continue
+    pkgs = {}
+    for m in glob.glob(os.path.join(v, "lib/python*/site-packages/*.dist-info/METADATA")):
+        name = ver = ""
+        with open(m, errors="replace") as f:
+            for line in f:
+                if not line.strip():
+                    break
+                if line.startswith("Name:"):
+                    name = line[5:].strip()
+                elif line.startswith("Version:"):
+                    ver = line[8:].strip()
+        if name and ver:
+            pkgs[re.sub(r"[-_.]+", "-", name).lower()] = ver
+    doc["venvs"][os.path.abspath(v)] = pkgs
+tmp = out + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(doc, f)
+os.chmod(tmp, 0o640); os.replace(tmp, out)
+PY
+# One writer of the live tree at a time: builder-land merges here too, and holds the same lock (review).
+exec 9>"$(git rev-parse --git-dir)/live-tree.lock" || stop "could not open the live-tree lock."
+flock -n 9 || { echo "moses-pull: builder-land is using the tree; next time"; exit 0; }
+# A restart mid-job would cut off Builder or a conversation; wait for a quiet moment instead.
+if busy >/dev/null; then
+    record deferred "a job or a conversation was running; waiting for a quiet moment"
+    # Waiting is right; waiting forever in silence is not: say so once after six hours.
+    if python3 -c 'import json,sys,time; d=json.load(open(sys.argv[1])); sys.exit(0 if time.time()-d["deferred_since"]>21600 and not d["deferral_alarmed"] else 1)' "$STATE/pull.json" 2>/dev/null; then
+        python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["deferral_alarmed"]=True; json.dump(d,open(p,"w"))' "$STATE/pull.json"
+        alarm ":hourglass: Your latest Moses changes have waited six hours to go live: something of mine has been running the whole time. They go live at the next quiet moment."
+    fi
+    echo "moses-pull: a job or a conversation is running; next time"; exit 0
+fi
+git fetch -q origin || stop "I couldn't fetch from from-operator.git. Nothing changed."
+before=$(git rev-parse HEAD)
+target=$(git rev-parse origin/main)
+# Nothing new from the operator means nothing to take live and nothing to say, dirty tree or not (2026-11-09: the
+# dirty check ran first and alarmed every 16 minutes about "your latest changes" when there were none).
+git merge-base --is-ancestor origin/main HEAD && { record ok "already up to date at ${before:0:7}"; exit 0; }
+rejected=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("rejected",""))' "$STATE/pull.json" 2>/dev/null)
+[ -n "$rejected" ] && [ "$rejected" = "$target" ] && { echo "moses-pull: ${target:0:7} was already turned down; waiting for a new push"; exit 0; }
+dirty=$(git status --porcelain | head -5 | cut -c4- | tr '\n' ' ')
+[ -z "$dirty" ] || stop "my tree has uncommitted changes (${dirty% }), so I left it alone. Nothing changed."
+
+if git merge-base --is-ancestor HEAD origin/main; then
+    git merge -q --ff-only origin/main || stop "a fast-forward to your main failed. Nothing changed."
+else
+    # Builder landed something here that operator has not merged yet: combine them, or stop on a conflict.
+    if ! out=$(git merge --no-edit -m "Merge the operator's main into the live tree (moses-pull)" origin/main 2>&1); then
+        git merge --abort >/dev/null 2>&1
+        stop "your main and what Builder landed here conflict, so I backed the merge out. Merge from-moses into your tree, fix it there and push again. $(printf '%s' "$out" | grep -m3 CONFLICT | tr '\n' ' ')" "$target"
+    fi
+fi
+after=$(git rev-parse HEAD)
+n=$(git rev-list --count "$before..$after")
+
+# PACKAGES (2026-11-16): each venv this account runs from has a pinned list in the repo. The operator's account
+# cannot touch these venvs, so a list that changed in this pull is installed here, as this account,
+# before anything restarts. A failed install puts the tree back and restarts nothing; a rollback after a
+# failed restart reinstalls the list as it was. Why: the weekly check found critical advisories in the
+# MCP venv on 2026-11-16, and there was no way for the operator's upgrade to reach it.
+LOCKS=(${MOSES_PULL_LOCKS:-"mcp/requirements.lock:$SRC/mcp/venv" "agent/requirements.lock:$HOME/moses-venv"})
+install_locks() {   # install_locks <rev> : prints what it installed, fails on the first error
+    # Each venv remembers the list it last installed (.moses-lock, the list's git blob id), so a list
+    # that arrived while an older moses-pull ran, or an install that never finished, is still installed.
+    local rev=$1 pair lock venv want tmp
+    for pair in "${LOCKS[@]}"; do
+        lock=${pair%%:*}; venv=${pair#*:}
+        [ -x "$venv/bin/python" ] || continue
+        want=$(git rev-parse -q --verify "$rev:$lock" 2>/dev/null) || continue
+        [ "$want" = "$(cat "$venv/.moses-lock" 2>/dev/null)" ] && continue
+        tmp=$(mktemp) || return 1
+        git show "$rev:$lock" > "$tmp" || { rm -f "$tmp"; return 1; }
+        if ! out=$("$venv/bin/python" -m pip install -q --disable-pip-version-check -r "$tmp" 2>&1); then
+            rm -f "$tmp"; printf '%s' "$lock: $(printf '%s' "$out" | grep -m1 -iE 'error' | cut -c1-200)"; return 1
+        fi
+        rm -f "$tmp"; printf '%s\n' "$want" > "$venv/.moses-lock"; printf '%s ' "$lock"
+    done
+}
+if ! installed=$(install_locks "$after"); then
+    git reset --hard -q "$before"
+    install_locks "$before" >/dev/null 2>&1
+    stop "installing the pinned packages failed (${installed}), so I put the tree back to ${before:0:7} and restarted nothing." "$target"
+fi
+[ -n "$installed" ] && echo "moses-pull: installed ${installed% }"
+
+down() {
+    local bad=""
+    for u in "${UNITS[@]}"; do systemctl --user is-active --quiet "$u" || bad="$bad $u"; done
+    printf '%s' "${bad# }"
+}
+systemctl --user restart "${UNITS[@]}"; sleep "$SETTLE"
+bad=$(down)
+if [ -n "$bad" ]; then
+    git reset -q --hard "$before"
+    [ -n "$installed" ] && install_locks "$before" >/dev/null 2>&1
+    systemctl --user restart "${UNITS[@]}"; sleep "$SETTLE"
+    still=$(down)
+    record rolled-back "at ${after:0:7} these did not stay up: $bad; went back to ${before:0:7}${still:+, and still down: $still}" "$target"
+    alarm ":rotating_light: Your latest Moses changes (\`${after:0:7}\`) took down: $bad. I put the tree back to \`${before:0:7}\` and restarted${still:+, but these are still down: $still}. Check \`journalctl --user -u ${bad%% *}\` as moses."
+    exit 1
+fi
+git remote get-url out >/dev/null 2>&1 && { git push -q out HEAD:main 2>/dev/null || echo "moses-pull: could not push to out" >&2; }
+record ok "took $n commit(s) live: ${before:0:7} → ${after:0:7}"
+echo "moses-pull: took $n commit(s) live: ${before:0:7} → ${after:0:7}"

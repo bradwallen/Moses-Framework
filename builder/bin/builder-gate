@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# builder-gate — run this clone's gate exactly as the runner will, as ONE permitted command.
+#
+#   /home/operator/Projects/moses/builder/bin/builder-gate                     (from inside a Builder clone)
+#   /home/operator/Projects/moses/builder/bin/builder-gate --only PATH         one test file from that gate
+#
+# --ONLY (2026-10-29). The moses gate takes 3½–5½ minutes, and this was the only way Builder could run a
+# test, so watching each new guard fail cost a whole gate run: on job 1993898 his edits took two minutes
+# and five gate runs took twenty. --only runs ONE file from the gate's own list, with the gate's own
+# command. The steps that support it are the loops that check GATE_ONLY themselves (`[ -z
+# "${GATE_ONLY:-}" ] || [ "${t#./}" = "${GATE_ONLY#./}" ] || continue`), so the list of files and how each
+# runs stay declared once, in KT_GATE, and a file the gate skips (test-guards.sh) is skipped here too.
+# Steps without that check are not run under --only. If nothing ran, it says so and exits 3: a run that
+# tested nothing must not read as green. It is never a substitute for the gate, which the runner runs
+# whole after every commit.
+#
+# WHY THIS EXISTS (2026-10-01). Builder's brief said "Run the gate commands above yourself" — and for the
+# Python targets the gate IS a shell loop (`fail=0; for t in $(find …); do …`), which his permission
+# list refuses, correctly, because a for-loop is an arbitrary shell program. So every build on those
+# targets was ordered to run a command it was forbidden to run. 24 of 29 builds recorded refusals; on
+# the day this was written every one of the seven was Builder trying to run the gate another way — a
+# loop, a .gate.sh he then could not delete, `xargs sh -c` — and his report said "I wasn't allowed to
+# run the full gate".
+#
+# THIS GRANTS NOTHING NEW. The commands it runs are the target's own KT_GATE, read from the LIVE config
+# in the Moses tree — outside the clone, where Builder cannot edit them — and they are what the runner
+# executes anyway the moment he commits. Running a test file is already running arbitrary code; that is
+# what testing is. What changes is that a wall which only produced wasted turns and scratch files is gone.
+#
+# The target comes from WHERE IT IS RUN, never from an argument or the environment: the working tree must
+# be a clone under builder/repo/<target>. Anything else is refused, so it cannot be pointed at another
+# target's gate or run outside the sandbox.
+set -uo pipefail
+. "$(dirname "$(readlink -f "$0")")/../../agent/lib/moses-env.sh"
+# THE RUNNER'S GATE RUNS IN A BUBBLEWRAP SANDBOX (builder/lib/sandbox.sh, 2026-11-04); this one runs inside
+# Claude Code's sandbox instead, because a sandbox cannot be started from inside another on the server. Both
+# refuse the network. The runner's also hides the home directory, so a test that reads ~ passes here and
+# fails there. BUILDER_GATE_LOCAL tells builder/test-sandbox.sh it is in that nested case.
+export BUILDER_GATE_LOCAL=1
+
+top=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "builder-gate: not inside a git working tree" >&2; exit 2; }
+repos=$(readlink -f "$MOSES_ROOT/builder/repo")
+case "$(readlink -f "$top")" in
+  "$repos"/*) ;;
+  *) echo "builder-gate: $top is not a Builder clone (must be under $repos) — refusing" >&2; exit 2 ;;
+esac
+target=$(basename "$top")
+[[ "$target" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "builder-gate: odd target name '$target' — refusing" >&2; exit 2; }
+env_file="$MOSES_ROOT/builder/targets/$target.env"
+[ -r "$env_file" ] || { echo "builder-gate: no target registry file for '$target'" >&2; exit 2; }
+
+KT_GATE=()
+# shellcheck disable=SC1090
+. "$env_file"
+[ "${#KT_GATE[@]}" -gt 0 ] || { echo "builder-gate: '$target' declares no gate" >&2; exit 2; }
+
+cd "$top" || exit 2
+
+if [ "${1:-}" = "--only" ]; then
+    only=${2:-}
+    [ -n "$only" ] && [ $# -eq 2 ] || { echo "usage: builder-gate --only PATH   (one test file the gate runs)" >&2; exit 2; }
+    only=${only#./}
+    case "$only" in /*|*..*) echo "builder-gate: give a path inside this clone, like agent/x_test.py" >&2; exit 2 ;; esac
+    [ -f "$only" ] || { echo "builder-gate: no file $only in this clone" >&2; exit 2; }
+    out=$(mktemp); ran=0; red=0; n=0
+    for step in "${KT_GATE[@]}"; do
+        n=$((n+1))
+        case "$step" in *GATE_ONLY*) ;; *) continue ;; esac
+        GATE_ONLY="$only" bash -c "$step" 2>&1 | tee "$out"
+        [ "${PIPESTATUS[0]}" -eq 0 ] || red=1
+        grep -qxF -e "== $only" -e "== ./$only" "$out" && ran=1
+    done
+    rm -f "$out"
+    if [ "$ran" -eq 0 ]; then
+        echo "NOTHING RAN — $only is not a file this target's gate runs one at a time (or the gate skips it)."
+        echo "Run the whole gate:  $0"
+        exit 3
+    fi
+    [ "$red" -eq 0 ] && { echo "ONE TEST GREEN — $only. Not the gate: run the whole gate before you commit."; exit 0; }
+    echo "ONE TEST RED — $only."
+    exit 1
+fi
+
+n=0
+for step in "${KT_GATE[@]}"; do
+    n=$((n+1))
+    echo "== gate step $n/${#KT_GATE[@]}: $step"
+    if ! bash -c "$step"; then
+        echo "GATE RED at step $n — fix this before committing; the runner will stop here too."
+        exit 1
+    fi
+done
+echo "GATE GREEN — all ${#KT_GATE[@]} step(s) passed, exactly as the runner will run them."

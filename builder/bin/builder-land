@@ -1,0 +1,375 @@
+#!/usr/bin/env bash
+# builder-land — finish a job that is sitting on a branch: merge it, make it live, and check it is.
+#
+#   builder-land <job-id|branch>          merge, restart what runs it, verify, report
+#   builder-land <job-id|branch> --anyway land despite a PLAUSIBLE note (the operator said so)
+#   builder-land --list                   branches waiting, and whether each one may land
+#
+# WHY THIS EXISTS. The operator, 2026-09-17, after watching a job go green: *"Just need Moses to be able to
+# finish up the job on command."* Builder's moses work stops at a branch on purpose — a change here
+# can break the gate that would have caught it — but "a human merges" had quietly become "the operator is
+# handed two git commands", which is the one thing he does not do. The branch rule was never about
+# who types; it was about a decision being made deliberately, on a reviewed branch. Saying "merge
+# it" IS that decision. This performs it and then proves it landed.
+#
+# WHAT IT REFUSES, and each one is a real failure it was built against:
+#   • a job whose review was not clean          — the gate that blocks a push must block a merge
+#   • a PLAUSIBLE note nobody has answered      — 2026-09-17: Reviewer passed a branch "with a note",
+#                                                 and the note was the thing that mattered. Landing
+#                                                 it silently is exactly the mistake not made that day
+#   • a target that does not land on a branch   — product already deploys itself; nothing to do here
+#   • a dirty tree, or a branch already merged  — say so rather than guess
+#   • a branch that ADDS a Builder target        — #14: a new target opens a repository to an
+#     with no one-time code waiting for it        unattended builder, so it takes the operator's code. A
+#                                                 Builder job on `moses` could otherwise add one in a
+#                                                 branch and have this merge it, skipping the gate.
+#                                                 Editing an existing target needs no code (his call).
+#   • a branch that REPOINTS an existing target — the operator, 2026-10-17: a code only when a NEW project
+#     (KT_SOURCE / KT_PUSH_REMOTE changed)          starts, and pointing a target at another folder
+#                                                 IS starting one. So no branch may do it at all —
+#                                                 it is refused outright, with no code that unlocks
+#                                                 it. The way to work in a new folder is the
+#                                                 tracker's new build, where the code is asked.
+#
+# IT REPORTS WHAT IS LIVE, NOT WHAT IT COPIED. The merge is not the end: the listener runs from this
+# source tree as a systemd USER unit, so the change is live only once that unit has restarted and
+# come back up. Builder's own briefing said `/opt/moses` for months, which does not exist, and both
+# Builder and Moses repeated it to the operator. So this reads the restart command from the target registry,
+# runs it, and then checks the unit is actually up before it says the word "live".
+set -uo pipefail
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+BUILDER=${BUILDER_HOME:-$(cd "$HERE/.." && pwd)}
+JOBS=${BUILDER_JOBS:-$BUILDER/jobs}
+TARGETS=${BUILDER_TARGETS:-$BUILDER/targets}
+# BESIDE THE JOBS IT DESCRIBES, and owned by the user that writes it. It was /var/lib/moses at first,
+# which is root-owned: the very first real land (2026-09-17) merged correctly and then could not
+# record itself, and the redirection error leaked into Moses's answer in Slack. The proposal that came
+# out of that was to chown the file — the better fix is to stop needing root for a log written by a
+# script that runs as operator.
+LOG=${BUILDER_LAND_LOG:-$BUILDER/lands.jsonl}
+
+# THE CODE HELPER (agent/moses-mfa, root-owned, via sudo). Overridable so test-land.sh can run the real
+# script unprivileged against a scratch seed; the helper itself ignores its own overrides as root.
+read -ra MFA <<< "${BUILDER_MFA_CMD:-sudo -n /usr/local/bin/moses-mfa}"
+
+say()  { printf '%s\n' "$*"; }
+die()  { printf 'REFUSED: %s\n' "$*"; record "refused" "$*"; exit 2; }
+
+record() {
+    # THE WHOLE BLOCK IS WRAPPED, not just the printf. `printf … >> "$LOG" 2>/dev/null` does NOT
+    # silence a redirection failure: the shell opens the file before the command runs, so the
+    # "Permission denied" comes from the shell itself and lands on ITS stderr. That is how the first
+    # real land reported an error alongside a merge that had worked perfectly.
+    {
+        mkdir -p "$(dirname "$LOG")" || true
+        printf '{"at":"%s","job":"%s","branch":"%s","target":"%s","outcome":"%s","detail":"%s"}\n' \
+            "$(date -Is)" "${JOB_ID:-}" "${BRANCH:-}" "${TARGET:-}" "$1" \
+            "$(printf '%s' "${2:-}" | tr -d '"\n' | head -c 300)" >> "$LOG"
+    } 2>/dev/null || true
+}
+
+# ── Which job? ───────────────────────────────────────────────────────────────
+# Accepts a job id or a branch name, because the operator reads branch names in Slack and job ids in reports,
+# and being told "no such job" for a name you just read is the kind of friction that sends people
+# back to typing git themselves.
+find_job() {
+    local want=$1 d
+    [ -d "$JOBS/$want" ] && { printf '%s' "$want"; return; }
+    for d in "$JOBS"/*/; do
+        [ -r "$d/branch" ] || continue
+        if [ "$(cat "$d/branch")" = "$want" ]; then printf '%s' "$(basename "$d")"; return; fi
+    done
+    return 1
+}
+
+# The Builder targets a branch ADDS to the registry this lander reads — only when that registry lives
+# inside the branch's own repository (it does for `moses`). --no-renames, because with rename
+# detection on, moving product.env to a new name shows as a rename and never as an addition.
+new_targets() {
+    local src=$1 main=$2 branch=$3 top rel
+    top=$(git -C "$src" rev-parse --show-toplevel 2>/dev/null) || return 0
+    rel=$(realpath -m --relative-to="$top" "$TARGETS" 2>/dev/null) || return 0
+    case "$rel" in ..*|/*) return 0 ;; esac
+    # A diff that cannot be computed (no merge base, a missing ref) is a FAILURE, never "adds nothing".
+    local out
+    out=$(git -C "$src" diff --no-renames --name-only --diff-filter=A "$main...$branch" -- "$rel/*.env" 2>/dev/null) || return 1
+    printf '%s\n' "$out" | while read -r f; do [ -n "$f" ] && basename "$f" .env; done
+    return 0
+}
+
+# Existing targets a branch REPOINTS: any change, between the merge base and the branch, to an
+# uncommented line that names KT_SOURCE or KT_PUSH_REMOTE or uses eval. Also KT_AUTO_LAND/KT_CONTINUE
+# (what the operator's code grants) and KT_SANDBOX_* (what the gate sandbox can see, 2026-11-04): a job that
+# could widen its own sandbox would make lib/sandbox.sh a suggestion. Those are single-line values so
+# this line check sees every change to them. Text, never sourced: the
+# branch is not merged yet, and running its contents to read two variables would execute it.
+# Comments are dropped first, so rewording one is not a repoint — a guard that fires on correct work
+# gets switched off. The limit, said out loud: an assignment hidden from this text (built from parts
+# without eval) is not seen here; Reviewer's review is what stands behind that.
+repointed_targets() {
+    local src=$1 main=$2 branch=$3 top rel base files f a b
+    top=$(git -C "$src" rev-parse --show-toplevel 2>/dev/null) || return 0
+    rel=$(realpath -m --relative-to="$top" "$TARGETS" 2>/dev/null) || return 0
+    case "$rel" in ..*|/*) return 0 ;; esac
+    base=$(git -C "$src" merge-base "$main" "$branch" 2>/dev/null) || return 1
+    files=$(git -C "$src" diff --no-renames --name-only --diff-filter=M "$base" "$branch" -- "$rel/*.env" 2>/dev/null) || return 1
+    for f in $files; do
+        a=$(git -C "$src" show "$base:$f" 2>/dev/null | sed -E '/^[[:space:]]*#/d; s/[[:space:]]+#.*$//' \
+            | grep -E 'KT_SOURCE|KT_PUSH_REMOTE|KT_AUTO_LAND|KT_CONTINUE|KT_SANDBOX|(^|[^[:alnum:]_])eval([^[:alnum:]_]|$)')
+        b=$(git -C "$src" show "$branch:$f" 2>/dev/null | sed -E '/^[[:space:]]*#/d; s/[[:space:]]+#.*$//' \
+            | grep -E 'KT_SOURCE|KT_PUSH_REMOTE|KT_AUTO_LAND|KT_CONTINUE|KT_SANDBOX|(^|[^[:alnum:]_])eval([^[:alnum:]_]|$)')
+        [ "$a" = "$b" ] || basename "$f" .env
+    done
+    return 0
+}
+
+# A target file a branch CHANGES may hold only plain settings — `KT_NAME=` with a single-quoted,
+# double-quoted (no $ or backtick) or bare value, single-quoted array entries, `)`, comments. The
+# repoint check above reads text, and the review of 2026-10-17 showed text can be fooled:
+# `declare "KT_AUTO_""LAND=1"` and `printf -v "KT_CONT""INUE" 1` both set the variable when the file
+# is sourced and name neither. Anything that could run or assemble at source time is refused, so
+# what the text says is what the file does. All four targets on main pass this as written.
+odd_target_lines() {
+    local src=$1 main=$2 branch=$3 top rel base files f
+    top=$(git -C "$src" rev-parse --show-toplevel 2>/dev/null) || return 0
+    rel=$(realpath -m --relative-to="$top" "$TARGETS" 2>/dev/null) || return 0
+    case "$rel" in ..*|/*) return 0 ;; esac
+    base=$(git -C "$src" merge-base "$main" "$branch" 2>/dev/null) || return 1
+    files=$(git -C "$src" diff --no-renames --name-only --diff-filter=M "$base" "$branch" -- "$rel/*.env" 2>/dev/null) || return 1
+    for f in $files; do
+        git -C "$src" show "$branch:$f" 2>/dev/null | python3 "$BUILDER/lib/target-shape.py" "$(basename "$f" .env)"
+    done
+    return 0
+}
+
+landable() {
+    # Echoes "" when it may land, or the reason it may not. Used by --list and by the land path, so
+    # the list cannot say "ready" about something the lander would then refuse.
+    local d=$1 status target branch
+    status=$(cat "$d/status" 2>/dev/null || echo "?")
+    target=$(cat "$d/target" 2>/dev/null || echo "?")
+    branch=$(cat "$d/branch" 2>/dev/null || echo "")
+    [ "$status" = "pushed" ] || { echo "the job is '$status', not 'pushed'"; return; }
+    [ -n "$branch" ] || { echo "the job recorded no branch"; return; }
+    local env="$TARGETS/$target.env"
+    [ -r "$env" ] || { echo "no target registry entry for '$target'"; return; }
+    # shellcheck disable=SC1090
+    local KT_PUSH_MODE="" KT_SOURCE="" KT_BRANCH=""; . "$env"
+    [ "$KT_PUSH_MODE" = "branch" ] || { echo "target '$target' lands with push mode '$KT_PUSH_MODE', so there is no branch to merge"; return; }
+    [ -d "$KT_SOURCE/.git" ] || { echo "no repository at $KT_SOURCE"; return; }
+    # A target with a remote gets Builder's branch THERE, not in this checkout (builder-run pushes to
+    # KT_PUSH_REMOTE, else the checkout's origin). Until 2026-10-14 this only looked locally, so no
+    # job on moses-framework, which pushes to GitHub, could ever land. Fetch it from where it went.
+    if ! git -C "$KT_SOURCE" rev-parse --verify -q "refs/heads/$branch" >/dev/null 2>&1; then
+        local KT_PUSH_REMOTE=""; . "$env"
+        local remote=${KT_PUSH_REMOTE:-$(git -C "$KT_SOURCE" remote get-url origin 2>/dev/null)}
+        [ -n "$remote" ] && git -C "$KT_SOURCE" fetch -q "$remote" "refs/heads/$branch:refs/heads/$branch" >/dev/null 2>&1
+    fi
+    git -C "$KT_SOURCE" rev-parse --verify "$branch" >/dev/null 2>&1 || { echo "branch '$branch' is not in $KT_SOURCE or its push remote"; return; }
+    if git -C "$KT_SOURCE" merge-base --is-ancestor "$branch" "${KT_BRANCH:-main}" 2>/dev/null; then
+        echo "already merged into ${KT_BRANCH:-main}"; return
+    fi
+    # The same verdict the push gate read. A job only reaches "pushed" if this passed once, but it is
+    # re-read here rather than trusted: the file is on disk, the check costs nothing, and "it must
+    # have been fine earlier" is how a stale pass survives a rewritten history.
+    local review_ok=1 review_why="" plausible=""
+    # shellcheck disable=SC1091
+    . "$BUILDER/lib/review-verdict.sh"
+    review_verdict 0 "$d/review.txt"
+    [ "$review_ok" = 1 ] || { echo "$review_why"; return; }
+    if [ -n "$plausible" ] && [ "${ANYWAY:-0}" != 1 ]; then
+        echo "the review left a note nobody has answered — $(printf '%s' "$plausible" | head -1)"
+        return
+    fi
+    local t rc added moved odd
+    odd=$(odd_target_lines "$KT_SOURCE" "${KT_BRANCH:-main}" "$branch") \
+        || { echo "could not read the target files the branch changes, so it cannot land"; return; }
+    if [ -n "$odd" ]; then
+        echo "the branch changes a Builder target with a line that is not a plain setting ($(printf '%s' "$odd" | head -1)). Target files hold KT_NAME=value lines only, so what they say is what they do"
+        return
+    fi
+    moved=$(repointed_targets "$KT_SOURCE" "${KT_BRANCH:-main}" "$branch") \
+        || { echo "could not work out whether the branch repoints a Builder target, so it cannot land"; return; }
+    if [ -n "$moved" ]; then
+        echo "the branch changes a guarded line of the existing Builder target '$(printf '%s' "$moved" | head -1)': where it points (KT_SOURCE, KT_PUSH_REMOTE), what the operator's code grants (KT_AUTO_LAND, KT_CONTINUE) or what its gate sandbox can see (KT_SANDBOX_*). Working in a new folder is starting a new project: that happens from the tracker, where the operator's one-time code is asked, never in a branch. Widening a sandbox is the operator's change on main"
+        return
+    fi
+    added=$(new_targets "$KT_SOURCE" "${KT_BRANCH:-main}" "$branch") \
+        || { echo "could not work out whether the branch adds a Builder target, so it cannot be checked for a one-time code"; return; }
+    for t in $added; do
+        "${MFA[@]}" authorized new-build "$t" >/dev/null 2>&1; rc=$?
+        if [ "$rc" = 1 ]; then
+            echo "the branch adds a new Builder target '$t', which takes the operator's one-time code (#14), and none is waiting for it"
+            return
+        elif [ "$rc" != 0 ]; then
+            # "Could not check" is never "checked and fine".
+            echo "the branch adds a new Builder target '$t', and the one-time code check could not run (exit $rc)"
+            return
+        fi
+    done
+    echo ""
+}
+
+# ── --list ───────────────────────────────────────────────────────────────────
+if [ "${1:-}" = "--list" ]; then
+    found=0
+    for d in "$JOBS"/*/; do
+        [ -r "$d/branch" ] || continue
+        [ "$(cat "$d/status" 2>/dev/null)" = "pushed" ] || continue
+        why=$(landable "$d")
+        [ -n "$why" ] && [ "$why" = "already merged into main" ] && continue
+        found=1
+        if [ -z "$why" ]; then say "READY   $(cat "$d/branch")  [$(basename "$d")]"
+        else                  say "BLOCKED $(cat "$d/branch")  [$(basename "$d")] — $why"; fi
+    done
+    [ "$found" = 1 ] || say "Nothing is waiting on a branch."
+    exit 0
+fi
+
+WANT=${1:-}
+ANYWAY=0
+[ "${2:-}" = "--anyway" ] && ANYWAY=1
+[ -n "$WANT" ] || { say "usage: builder-land <job-id|branch> [--anyway] | --list"; exit 64; }
+
+JOB_ID=$(find_job "$WANT") || die "no job or branch called '$WANT'. Try: builder-land --list"
+DIR="$JOBS/$JOB_ID"
+BRANCH=$(cat "$DIR/branch" 2>/dev/null || echo "")
+TARGET=$(cat "$DIR/target" 2>/dev/null || echo "")
+
+why=$(landable "$DIR")
+[ -z "$why" ] || die "$why"
+
+# shellcheck disable=SC1090
+KT_SOURCE=""; KT_BRANCH=""; KT_LIVE_CMD=""; KT_LIVE_CHECK=""; . "$TARGETS/$TARGET.env"
+MAIN=${KT_BRANCH:-main}
+
+# A DIRTY TREE IS A REFUSAL, NOT SOMETHING TO TIDY. Somebody may be mid-edit in this checkout; a
+# merge that stashes their work to make room for itself is a much worse failure than not merging.
+dirty=$(git -C "$KT_SOURCE" status --porcelain | head -5)
+[ -z "$dirty" ] || die "$KT_SOURCE has uncommitted changes, so nothing was merged:
+$dirty"
+
+# A NEW TARGET SPENDS ITS CODE BEFORE THE MERGE, like moses-new-target: an authorization must never
+# survive the thing it authorized. landable() already confirmed one is waiting for each.
+added=$(new_targets "$KT_SOURCE" "$MAIN" "$BRANCH") \
+    || die "could not work out whether the branch adds a Builder target, so nothing was merged"
+for t in $added; do
+    auth=$("${MFA[@]}" authorized new-build "$t" 2>/dev/null | tail -1)
+    "${MFA[@]}" consume "$auth" >/dev/null 2>&1 \
+        || die "the one-time code for new target '$t' could not be used, so nothing was merged"
+    say "Used the operator's one-time code for the new Builder target \`$t\`."
+    record "authorized" "new-build:$t"
+done
+
+was=$(git -C "$KT_SOURCE" rev-parse --abbrev-ref HEAD)
+[ "$was" = "$MAIN" ] || git -C "$KT_SOURCE" checkout "$MAIN" >/dev/null 2>&1 \
+    || die "could not switch $KT_SOURCE to $MAIN (it is on $was)"
+
+before=$(git -C "$KT_SOURCE" rev-parse HEAD)
+# --no-ff so the branch is legible in the history afterwards: what landed, when, and as one unit that
+# can be reverted as one unit.
+# The history says how it was reviewed, truthfully. Until 2026-10-14 this read "reviewed clean" on every
+# landing, including one that went over an answered PLAUSIBLE note with --anyway.
+reviewed="reviewed clean"
+if [ "$ANYWAY" = 1 ] && grep -qE '^PLAUSIBLE\b' "$DIR/review.txt" 2>/dev/null; then
+    reviewed="landed over a review note, on the operator's word"
+fi
+# Say what the review could NOT judge, rather than calling it clean (review of 2026-10-17).
+_nu=$(grep -cE '^UNCHECKED\b' "$DIR/review.txt" 2>/dev/null || true)
+[ "${_nu:-0}" -gt 0 ] && reviewed="$reviewed, $_nu criteria not checkable from the diff"
+# One writer of the live tree at a time: moses-pull merges the operator's pushes here and holds the same lock.
+exec 8>"$(git -C "$KT_SOURCE" rev-parse --absolute-git-dir)/live-tree.lock" && flock -w 120 8 \
+    || die "the live tree stayed busy (moses-pull) for two minutes, so nothing was merged; try again"
+merge_out=$(git -C "$KT_SOURCE" merge --no-ff -m "Land $BRANCH (Builder job $JOB_ID, $reviewed)" "$BRANCH" 2>&1)
+merge_rc=$?
+if [ "$merge_rc" -ne 0 ]; then
+    git -C "$KT_SOURCE" merge --abort >/dev/null 2>&1
+    die "the merge did not apply cleanly, so it was backed out and nothing changed:
+$(printf '%s' "$merge_out" | head -10)"
+fi
+after=$(git -C "$KT_SOURCE" rev-parse HEAD)
+say "Merged \`$BRANCH\` into $MAIN — \`${after:0:7}\`"
+# MF8: when Moses runs as his own account, operator sees a land only through the one-way repo (remote `out`,
+# from-moses.git). The operator merges it into his tree deliberately; nothing of moses's runs as operator by itself.
+# A failed push loses nothing (the merge is here), so it is said, not fatal.
+if git -C "$KT_SOURCE" remote get-url out >/dev/null 2>&1; then
+    git -C "$KT_SOURCE" push -q out "HEAD:$MAIN" 2>/dev/null \
+        && say "Shared with the operator's tree through from-moses.git." \
+        || say "Could not push to from-moses.git, so the operator's tree does not have this yet (the merge here stands)."
+fi
+
+# ── Making it live ───────────────────────────────────────────────────────────
+# HANDED OFF, NOT RUN HERE. Every unit that runs Moses starts from this source tree — the Slack
+# listener and both MCP servers — so whichever one is asking for this merge is a process the restart
+# is about to kill. Restarting in-line would take down the caller mid-answer and the result would
+# reach nobody. builder-land-live does it detached and reports the outcome to the conversation that
+# asked. See that file for the failure this was written from.
+#
+# No live command recorded for this target means merging IS the whole job, and this says that rather
+# than implying something was activated.
+# shellcheck disable=SC1090
+KT_LIVE_CMD=""; KT_CONTINUE=0; . "$TARGETS/$TARGET.env"
+record "merged" "${after:0:7}"
+
+# A project started with the operator's code keeps building (KT_CONTINUE): builder-next briefs the next piece of
+# its scope. Detached, for the same reason as the restart below — this may be running inside the job
+# that is about to be followed.
+if [ "${KT_CONTINUE:-0}" = 1 ]; then
+    nxenv=(--setenv=XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}")
+    for v in BUILDER_HOME BUILDER_JOBS BUILDER_TARGETS BUILDER_LAND_LOG BUILDER_SLACK_ENV BUILDER_SLACK_CHANNEL BUILDER_MFA_CMD MOSES_REGISTRY BUILDER_START_BIN BUILDER_LAND_BIN MOSES_MCP_DIR MOSES_PUBLISH_BIN; do
+        [ -n "${!v+x}" ] && nxenv+=(--setenv="$v=${!v}")
+    done
+    if ! { command -v systemd-run >/dev/null 2>&1 \
+           && systemd-run --user --collect --quiet --unit="builder-after-land-${JOB_ID}" "${nxenv[@]}" \
+                "$HERE/builder-next" --after-land "$JOB_ID" 2>>"$DIR/next.log"; }; then
+        setsid "$HERE/builder-next" --after-land "$JOB_ID" >> "$DIR/next.log" 2>&1 < /dev/null &
+    fi
+    say "Handed to builder-next, which decides whether Builder builds the next piece of the scope and says so in this thread."
+fi
+
+if [ -z "$KT_LIVE_CMD" ]; then
+    say "Nothing needs restarting for this target — the merge is the whole job."
+    say ""
+    say "Branch \`$BRANCH\` is merged and can be deleted."
+    exit 0
+fi
+
+# SETSID IS NOT ENOUGH, and the first real land proved it. `setsid` gives the child a new session; it
+# leaves it in the CALLER'S CGROUP. systemd kills a unit's whole cgroup when it stops it, so the
+# restart command killed the very script that was running it, halfway through: `moses` and `moses-mcp`
+# came back, `moses-mcp-public` never restarted, the health check never ran, and the Slack report that
+# is this script's entire reason for existing was never sent. Measured afterwards — a setsid child
+# reads the same cgroup path as its parent, a systemd-run child gets its own.
+#
+# So the live step is launched as its own transient unit, which survives its parent being stopped.
+# --collect so the finished unit does not linger in the failed/inactive list.
+LIVE_UNIT="builder-land-live-${JOB_ID}"
+# A TRANSIENT UNIT STARTS FROM A CLEAN ENVIRONMENT — it inherits nothing from this shell. Found by
+# running the whole thing end to end rather than trusting that "it launched": the unit came up, could
+# not see BUILDER_JOBS, exited "no such job", and NOTHING restarted while this script had already said
+# it was restarting. Every override this script honors is handed over explicitly, or the same silence
+# comes back the first time anything runs outside the default paths.
+setenvs=(--setenv=XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}")
+for v in BUILDER_HOME BUILDER_JOBS BUILDER_TARGETS BUILDER_LAND_LOG BUILDER_SLACK_ENV BUILDER_SLACK_CHANNEL; do
+    [ -n "${!v+x}" ] && setenvs+=(--setenv="$v=${!v}")
+done
+if command -v systemd-run >/dev/null 2>&1 \
+   && systemd-run --user --collect --quiet --unit="$LIVE_UNIT" "${setenvs[@]}" \
+        "$HERE/builder-land-live" "$JOB_ID" "${after:0:7}" 2>>"$DIR/land-live.log"; then
+    :
+else
+    # No user systemd (a container, a test box): better to run it attached than not at all. It may be
+    # cut short by its own restart, which is exactly the failure above — so say so rather than let a
+    # silent half-deploy look like a success.
+    say "(no systemd-run available — running the restart in line; if this message is the last thing"
+    say " you see, the restart cut this process off and the services need checking by hand)"
+    setsid "$HERE/builder-land-live" "$JOB_ID" "${after:0:7}" \
+        >> "$DIR/land-live.log" 2>&1 < /dev/null &
+    disown 2>/dev/null || true
+fi
+
+say "Restarting what runs it now — the result posts back here in a few seconds."
+say ""
+say "Branch \`$BRANCH\` is merged and can be deleted."
+exit 0

@@ -1,0 +1,10 @@
+[Unit]
+Description=Moses — collect resource usage for the server and the second machine
+
+[Service]
+Type=oneshot
+Environment=XDG_RUNTIME_DIR=/run/user/%U
+ExecStart=%h/Projects/moses/agent/moses-hardware
+# The second machine being unreachable is a RESULT the collector records, not a fault — it still writes the file
+# with the server's numbers and the reason the second machine could not be read.
+SuccessExitStatus=0 1

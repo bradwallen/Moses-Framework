@@ -1,0 +1,454 @@
+#!/usr/bin/env python3
+"""moses-framework-sync — make the public framework checkout match this tree, filtered by framework.map.
+
+    agent/moses-framework-sync --check      say how far behind the framework is; change nothing
+    agent/moses-framework-sync              copy what ships, remove what no longer does
+    agent/moses-framework-sync --framework PATH    (default: $MOSES_FRAMEWORK, else ../moses-framework)
+
+WHY (2026-09-21). The framework was a hand-kept copy in a different layout. Every sync was a per-file
+translation plus a three-way merge against scrubbing done on the framework side, so it was skipped,
+and the framework fell 57 commits behind in 18 days with nothing saying so. Now the framework IS this
+tree, filtered: a shipped file is copied byte for byte, so it can be COMPARED, and `--check` is a
+number instead of a feeling.
+
+THREE REFUSALS, all before anything is written:
+  * a tracked file framework.map does not classify — a new file is a decision, not a default;
+  * a framework checkout with uncommitted changes — they would be overwritten without a trace;
+  * a shipped file the framework's own secret scanner rejects. The scanner is the framework's, not a
+    copy of it here, so the two can never disagree about what a secret looks like.
+
+OPERATOR NAMES ARE REWRITTEN ON THE WAY OUT (2026-10-10). The operator: "hostnames are cleaned out and made
+generic. It's a framework for someone else to use and they'll choose their own hostnames." The
+operator's own tree keeps its real names — its docs have to say where things actually live — so the
+rewrite happens here, from `framework.scrub` (private, next to framework.map):
+
+    domain  <real-domain>  <generic-domain>    the domain and every subdomain of it
+    text    <real>         <generic>           an exact string: an address, an id, a machine name
+    allow   <glob> <exact text…>               kept as written, and never a leak, in the public files
+                                               the glob matches: an author's credit in LICENSE is not
+                                               the operator's config, while the same name in a prompt is
+    word    <Real>         <generic words…>    a name, as a word: case-sensitive, so `the server` is not
+                                               `Reserved`; inside identifiers too (`moses_builder_start`,
+                                               `BuilderJob`); the generic may be several words
+
+WORD RULES (2026-11-27). The operator: "a framework, as I've said a million times, should be generically
+adoptable by someone." Exact strings were enough for hostnames, but the operator's NAME, his servers,
+his product and his agents' names are words in prose and in identifiers, and an exact-string rule
+would have turned "Reserved" into nonsense. A word rule matches only where the name is not glued to
+more letters of the same case, so `Builder` matches `BuilderJob` and `builder` matches `builder_start`,
+but `the server` does not match `Reserved`. A generic like "the operator" is capitalized where the name
+began a sentence, and "the the server" is never written. The same rules rename shipped PATHS
+(`builder/bin/builder-run` → `builder/bin/builder-run`), so code that names a file and the file agree.
+
+Every <real> is then FORBIDDEN in the whole framework checkout, not only in what this run copied: a
+trace left anywhere — a framework-owned file, a spelling the rule did not catch — stops the sync by
+file and line. A shipped file is compared AFTER rewriting, so --check still means "byte for byte".
+
+PORTABILITY ONLY GOES DOWN (2026-10-10). The 2026-09-03 cleanup that had persona names read from the
+roster was undone by the first byte-for-byte sync on 2026-09-21: this tree had never been cleaned, so
+its literals were copied straight back, and the advisory checker said nothing because nobody ran it.
+Now every sync runs the framework's own `tools/check-portability.sh --counts` against
+`tools/portability-baseline`: a category that would go UP stops the sync by name; one that went down
+lowers its line, so the cleanup can happen a little at a time and never quietly reverse.
+
+It does not commit. What changed is left in the framework's working tree to be read, and the
+framework's pre-commit hook scans it again on the way in.
+
+Exit codes: 0 in step (or synced), 1 drift found by --check, 2 could not run. 2 must never read as 0:
+a check that could not look is not a clean result.
+"""
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+MAP = REPO / "framework.map"
+SCRUB = REPO / "framework.scrub"
+# Directories the framework takes from this tree. Anything in them that this tree does not ship is
+# removed by a sync; everything outside them (README, LICENSE, docs, config examples, tools, hooks,
+# installers, the role-named personas) is the framework's own and never touched.
+OWNED_DIRS = ("agent/", "builder/", "mcp/")
+# Fewer tracked files than this means the checkout or git is wrong, not that there is little to ship.
+MIN_FILES = 50
+
+
+def die(msg: str) -> None:
+    print(f"moses-framework-sync: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def tracked(root: Path) -> list[str]:
+    r = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True, text=True)
+    if r.returncode != 0:
+        die(f"git ls-files failed in {root}: {r.stderr.strip()}")
+    return sorted(p for p in r.stdout.split("\0") if p)
+
+
+def load_map() -> list[tuple[str, str, str]]:
+    if not MAP.is_file():
+        die(f"{MAP} is missing — without it nothing can be classified, so nothing is synced")
+    rules = []
+    for n, line in enumerate(MAP.read_text().splitlines(), 1):
+        line = line.split(" #", 1)[0].rstrip() if not line.lstrip().startswith("#") else ""
+        if not line.strip():
+            continue
+        parts = line.split(None, 2)
+        if len(parts) < 2 or parts[1] not in ("ship", "private"):
+            die(f"framework.map line {n}: expected '<pattern> ship [dest]' or '<pattern> private <reason>'")
+        pattern, verdict, rest = parts[0], parts[1], (parts[2] if len(parts) > 2 else "")
+        if verdict == "private" and not rest.strip():
+            die(f"framework.map line {n}: '{pattern}' is private with no reason — the reason is the point")
+        if verdict == "ship" and rest.strip() and (" " in rest.strip() or rest.strip().startswith("/")):
+            # A ship line takes a destination PATH, not a reason. Found the hard way: a reason written
+            # after `ship` would have been read as where to copy the file.
+            die(f"framework.map line {n}: '{rest.strip()}' is not a destination path — a ship line takes "
+                f"only a relative path; put reasons in a comment")
+        rules.append((pattern, verdict, rest.strip()))
+    return rules
+
+
+def classify(files: list[str], rules) -> tuple[dict[str, str], list[str], list[str]]:
+    """{source: dest} for what ships, the private list, and anything no rule matched."""
+    ships, private, unmatched = {}, [], []
+    for f in files:
+        for pattern, verdict, rest in rules:
+            if fnmatch.fnmatchcase(f, pattern):
+                if verdict == "ship":
+                    ships[f] = rest or f
+                else:
+                    private.append(f)
+                break
+        else:
+            unmatched.append(f)
+    return ships, private, unmatched
+
+
+ARTICLE_BEFORE = re.compile(r"\b(?:the|a|an|this|that|its|his|her|our|your|my|their)\s+$", re.IGNORECASE)
+# Only prose opens a sentence: a comment, a docstring line, a list item, or after a full stop. Inside a
+# quoted string the generic keeps its own case, or the same name could come out two ways in one test —
+# "The peer agent" in a fixture, "the peer agent" in what it asserts (found on the first full run).
+SENTENCE_START = re.compile(r"(?:^[\s#/*>\-]*|[.!?][\"'*)\]]*\s+|\"\"\"\s*)$")
+
+
+ALLOW: list[tuple[str, str]] = []   # (glob, phrase) from framework.scrub `allow` lines, set by load_scrub
+
+
+def masked(text: str, rel: str) -> str:
+    """`text` with each phrase allowed in public file `rel` swapped for a placeholder no rule can match.
+    Scoped to files on purpose: allowed everywhere, the author's credit also let "You are Moses, <the
+    author>'s agent" through in two system prompts (2026-11-28)."""
+    for i, (glob, phrase) in enumerate(ALLOW):
+        if fnmatch.fnmatchcase(rel, glob):
+            text = text.replace(phrase, f"\x00{i}\x00")
+    return text
+
+
+def unmasked(text: str) -> str:
+    for i, (_, phrase) in enumerate(ALLOW):
+        text = text.replace(f"\x00{i}\x00", phrase)
+    return text
+
+
+def word_pattern(real: str) -> re.Pattern:
+    """`real` as a word: not glued to a letter in front, nor to a letter of the same case behind — so
+    `builder_start`, `BuilderJob` and `MOSES_BUILDER` match, `Reserved` and `knights` do not."""
+    after = r"(?![a-z])" if real[-1].islower() else r"(?![A-Za-z])"
+    # A string escape in front is a boundary too: in "INCLUDES\tthe operator's" the letter before the name is
+    # the `t` of `\t`, and the first full run published that line untouched — the rewrite AND the leak
+    # scan both read it as one longer word (2026-11-28).
+    return re.compile(r"(?:(?<![A-Za-z])|(?<=\\[nrtfv0e]))" + re.escape(real) + after)
+
+
+def word_repl(real: str, generic: str):
+    def repl(m: re.Match) -> str:
+        line = m.string[m.string.rfind("\n", 0, m.start()) + 1:m.start()]
+        g = generic
+        if ARTICLE_BEFORE.search(line) and re.match(r"(?:the|a|an)\s", g, re.IGNORECASE):
+            g = g.split(None, 1)[1]                    # "the server box" → "the server box", not "the the"
+        if real[0].isupper() and g[:1].islower() and SENTENCE_START.search(line):
+            g = g[0].upper() + g[1:]                   # "the operator said" opening a sentence → "The operator said"
+        return g
+    return repl
+
+
+def load_scrub() -> tuple[list[tuple[re.Pattern, object]], list[tuple[str, re.Pattern]]]:
+    """(rewrites, forbidden) from framework.scrub. Text rules run first, longest first, so a specific
+    name (one host) can be given its own generic name before its domain's rule rewrites the rest; word
+    rules run last, longest first, so `Finance` is rewritten before a rule for `Pipe` could see it."""
+    if not SCRUB.is_file():
+        print(f"moses-framework-sync: no {SCRUB.name} — this operator's names are neither rewritten nor "
+              f"checked for", file=sys.stderr)
+        return [], []
+    texts, domains, words, forbid = [], [], [], []
+    for n, line in enumerate(SCRUB.read_text().splitlines(), 1):
+        line = line.split(" #", 1)[0].strip() if not line.lstrip().startswith("#") else ""
+        if not line:
+            continue
+        if line.startswith("allow"):
+            parts = line.split(None, 2)
+            if len(parts) != 3:
+                die(f"{SCRUB.name} line {n}: expected 'allow <glob> <exact text>'")
+            ALLOW.append((parts[1], parts[2].strip()))
+            continue
+        if line.startswith("word"):
+            # The real name may itself be two words ("Finance"): written with a `+` between them.
+            parts = line.split(None, 2)
+            if len(parts) != 3:
+                die(f"{SCRUB.name} line {n}: expected 'word <Real> <generic words…>'")
+            real, generic = parts[1].replace("+", " "), parts[2].strip()
+            if real.lower() in generic.lower():
+                die(f"{SCRUB.name} line {n}: the generic name '{generic}' still contains '{real}'")
+            pat = word_pattern(real)
+            words.append((len(real), pat, word_repl(real, generic)))
+            forbid.append((real, pat))
+            continue
+        parts = line.split()
+        if len(parts) != 3 or parts[0] not in ("domain", "text"):
+            die(f"{SCRUB.name} line {n}: expected 'domain <real> <generic>', 'text <real> <generic>' "
+                f"or 'word <Real> <generic words…>'")
+        kind, real, generic = parts
+        if real.lower() in generic.lower():
+            die(f"{SCRUB.name} line {n}: the generic name '{generic}' still contains '{real}'")
+        if kind == "domain":
+            # Any labels in front are kept: api.<real> becomes api.<generic>. The lookarounds stop
+            # notreal.com matching real.com.
+            pat = re.compile(r"(?<![A-Za-z0-9-])((?:[A-Za-z0-9-]+\.)*)" + re.escape(real) + r"(?![A-Za-z0-9-])",
+                             re.IGNORECASE)
+            domains.append((pat, r"\g<1>" + generic))
+            # Forbidden with the same boundaries, so notreal.com is not a leak of real.com.
+            forbid.append((real, re.compile(r"(?<![A-Za-z0-9-])" + re.escape(real) + r"(?![A-Za-z0-9-])",
+                                            re.IGNORECASE)))
+        else:
+            texts.append((len(real), re.compile(re.escape(real), re.IGNORECASE), generic.replace("\\", "\\\\")))
+            forbid.append((real, re.compile(re.escape(real), re.IGNORECASE)))
+    texts.sort(key=lambda t: -t[0])
+    words.sort(key=lambda t: -t[0])
+    return [(p, g) for _, p, g in texts] + domains + [(p, r) for _, p, r in words], forbid
+
+
+def scrub_path(path: str, rewrites) -> str:
+    """A shipped file's public path, rewritten by the same rules as its contents."""
+    for pat, generic in rewrites:
+        path = pat.sub(generic, path)
+    if any(c.isspace() for c in path):
+        die(f"a rule would put a space in the shipped path '{path}' — give that name a one-word generic")
+    return path
+
+
+def scrubbed(path: Path, rewrites, rel: str = "") -> bytes:
+    data = path.read_bytes()
+    if not rewrites:
+        return data
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data   # binary: nothing to rewrite, and the forbidden scan reads it as bytes anyway
+    text = masked(text, rel)
+    for pat, generic in rewrites:
+        text = pat.sub(generic, text)
+    return unmasked(text).encode("utf-8")
+
+
+def leaks(fw: Path, files: list[str], forbid) -> list[str]:
+    """Every file:line in the framework checkout that still names something the operator listed."""
+    found = []
+    for f in files:
+        for real, pat in forbid:
+            if pat.search(f):
+                found.append(f"{f}  (its path names {real})")
+        p = fw / f
+        if not p.is_file():
+            continue
+        text = p.read_bytes().decode("utf-8", errors="replace")
+        for n, line in enumerate(text.splitlines(), 1):
+            line = masked(line, f)
+            for real, pat in forbid:
+                if pat.search(line):
+                    found.append(f"{f}:{n}  ({real})")
+    return found
+
+
+def ratchet(fw: Path) -> tuple[list[str], str | None]:
+    """(what went up, the tightened baseline or None). Dies if it cannot measure: a ratchet that could
+    not look must not let a sync through looking like one that looked."""
+    checker, base = fw / "tools" / "check-portability.sh", fw / "tools" / "portability-baseline"
+    if not os.access(checker, os.X_OK) or not base.is_file():
+        return ["(could not run: tools/check-portability.sh or tools/portability-baseline is missing)"], None
+    st = subprocess.run([str(checker), "--selftest"], cwd=fw, capture_output=True, text=True)
+    if st.returncode != 0:
+        return ["(could not run: the portability checker's own self-test fails, so its counts mean nothing)"], None
+    r = subprocess.run([str(checker), "--counts"], cwd=fw, capture_output=True, text=True)
+    now = {}
+    for line in r.stdout.splitlines():
+        cat, _, n = line.partition("\t")
+        if n.strip().isdigit():
+            now[cat.strip()] = int(n)
+    if r.returncode != 0 or not now:
+        return [f"(could not run: the checker gave no counts — exit {r.returncode}: {r.stderr.strip()[:200]})"], None
+    lines, limits = base.read_text().splitlines(), {}
+    for line in lines:
+        cat, _, n = line.partition("\t")
+        if not line.startswith("#") and n.strip().isdigit():
+            limits[cat.strip()] = int(n)
+    raised = [f"{c}: {limits[c]} → {now[c]} in code" for c in now if c in limits and now[c] > limits[c]]
+    if raised:
+        return raised, None
+    out = [l for l in lines if l.startswith("#") or not l.strip()]
+    out += [f"{c}\t{min(n, limits.get(c, n))}" for c, n in now.items()]
+    new = "\n".join(out) + "\n"
+    return [], (new if new != base.read_text() else None)
+
+
+def same(a: Path, b: Path, rewrites, rel: str = "") -> bool:
+    return b.is_file() and scrubbed(a, rewrites, rel) == b.read_bytes() and (os.access(a, os.X_OK) == os.access(b, os.X_OK))
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--check", action="store_true")
+    ap.add_argument("--framework", default=os.environ.get("MOSES_FRAMEWORK", str(REPO.parent / "moses-framework")))
+    ap.add_argument("--quiet", action="store_true")
+    a = ap.parse_args()
+    fw = Path(a.framework).resolve()
+    if not (fw / ".git").exists():
+        die(f"{fw} is not a git checkout of the framework")
+    if fw == REPO:
+        die("the framework path is this tree — refusing to sync a tree onto itself")
+
+    files = tracked(REPO)
+    if len(files) < MIN_FILES:
+        die(f"only {len(files)} tracked files in {REPO} — the checkout looks wrong, refusing to judge it")
+    ships, private, unmatched = classify(files, load_map())
+    if unmatched:
+        print("moses-framework-sync: these files are in no line of framework.map — ship them, or say why not:",
+              file=sys.stderr)
+        for f in unmatched:
+            print(f"  {f}", file=sys.stderr)
+        sys.exit(2)
+
+    rewrites, forbid = load_scrub()
+    ships = {s: scrub_path(d, rewrites) for s, d in ships.items()}
+    dests = {d: s for s, d in ships.items()}
+    if len(dests) != len(ships):
+        seen: dict[str, str] = {}
+        clash = []
+        for s, d in ships.items():
+            if d in seen:
+                clash.append(f"{seen[d]} and {s} → {d}")
+            seen[d] = s
+        die("two shipped files would land on the same public path: " + "; ".join(clash))
+    global OWNED_DIRS
+    OWNED_DIRS = tuple(dict.fromkeys(OWNED_DIRS + tuple(scrub_path(d, rewrites) for d in OWNED_DIRS)))
+    fw_files = tracked(fw)
+    changed = [d for s, d in ships.items() if not same(REPO / s, fw / d, rewrites, d)]
+    stale = [f for f in fw_files if f.startswith(OWNED_DIRS) and f not in dests]
+
+    if a.check:
+        # Only the framework's OWN files can leak here — a shipped file is judged after rewriting.
+        # Files in the directories this tree owns are replaced or removed by the sync itself — an old
+        # path a rename leaves behind (builder/… once it ships as builder/…) is about to go, not a leak.
+        owned = [f for f in fw_files if f not in dests and not f.startswith(OWNED_DIRS)]
+        left = leaks(fw, owned, forbid)
+        if left:
+            print(f"framework names this operator in {len(left)} place(s) a sync does not rewrite — fix them there:")
+            for x in left:
+                print(f"  {x}")
+            sys.exit(1)
+        if changed or stale:
+            print(f"framework is behind: {len(changed)} file(s) to copy, {len(stale)} to remove "
+                  f"({len(ships)} ship, {len(private)} private)")
+            if not a.quiet:
+                for d in changed:
+                    print(f"  copy    {d}")
+                for d in stale:
+                    print(f"  remove  {d}")
+            sys.exit(1)
+        print(f"framework is in step: {len(ships)} files ship, {len(private)} stay private")
+        sys.exit(0)
+
+    dirty = subprocess.run(["git", "-C", str(fw), "status", "--porcelain"], capture_output=True, text=True)
+    if dirty.returncode != 0:
+        die("could not read the framework's status")
+    if dirty.stdout.strip():
+        die(f"{fw} has uncommitted changes — commit or discard them first; a sync would bury them")
+
+    left = leaks(fw, [f for f in fw_files if f not in dests and not f.startswith(OWNED_DIRS)], forbid)
+    if left:
+        print("\n".join(f"  {x}" for x in left), file=sys.stderr)
+        die(f"the framework's own files name this operator in {len(left)} place(s) — a sync does not "
+            f"rewrite those; fix them there first. Nothing was copied")
+
+    scanner = fw / "tools" / "scan-secrets.sh"
+    if not os.access(scanner, os.X_OK):
+        die(f"{scanner} is missing — refusing to copy anything the framework cannot scan")
+
+    for d in changed:
+        src, dst = REPO / dests[d], fw / d
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(scrubbed(src, rewrites, d))
+        shutil.copymode(src, dst)
+    for d in stale:
+        (fw / d).unlink()
+    # Stage exactly what this run wrote, so the framework's scanner reads it the way the hook will.
+    touched = changed + stale
+    if touched:
+        def undo() -> None:
+            subprocess.run(["git", "-C", str(fw), "reset", "-q", "--", *touched])
+            subprocess.run(["git", "-C", str(fw), "checkout", "-q", "--", "."])
+            subprocess.run(["git", "-C", str(fw), "clean", "-fdq", "--", *OWNED_DIRS])
+            for d in changed:   # an IGNORED copy is invisible to `git clean` — remove it by name
+                if not (fw / d).exists():
+                    continue
+                if subprocess.run(["git", "-C", str(fw), "ls-files", "--error-unmatch", d],
+                                  capture_output=True).returncode != 0:
+                    (fw / d).unlink()
+
+        # Not check=True: git refuses an explicitly named ignored path with an error on some versions and
+        # skips it silently on others. Either way the index is what gets checked, just below.
+        subprocess.run(["git", "-C", str(fw), "add", "-A", "--ignore-errors", "--", *touched], capture_output=True)
+        # A shipped file the framework's .gitignore excludes is NOT staged by `git add`, silently — so it
+        # would be neither committed nor scanned. Found when builder/guards.env was left untracked on the
+        # first real sync. Every copied file must be in the index, or nothing is kept.
+        staged = set(subprocess.run(["git", "-C", str(fw), "ls-files", "--cached", "--", *changed],
+                                    capture_output=True, text=True).stdout.split("\n"))
+        missing = [d for d in changed if d not in staged]
+        if missing:
+            undo()
+            die("the framework's .gitignore excludes shipped file(s): " + ", ".join(missing) +
+                " — add an exception there, or mark them private here; nothing was kept")
+        left = leaks(fw, tracked(fw) + [d for d in changed if d not in fw_files], forbid)
+        if left:
+            undo()
+            print("\n".join(f"  {x}" for x in left), file=sys.stderr)
+            die(f"the framework would still name this operator in {len(left)} place(s) — add a rule to "
+                f"{SCRUB.name}, or fix a framework-owned file by hand; nothing was kept")
+        raised, tightened = ratchet(fw)
+        if raised:
+            undo()
+            print("\n".join(f"  {x}" for x in raised), file=sys.stderr)
+            die("this sync would make the framework LESS portable — clean those up in this tree (the "
+                "framework is a copy of it), or run tools/check-portability.sh --show <category> to see "
+                "them; nothing was kept")
+        if tightened:
+            (fw / "tools" / "portability-baseline").write_text(tightened)
+            subprocess.run(["git", "-C", str(fw), "add", "--", "tools/portability-baseline"], check=True)
+            touched.append("tools/portability-baseline")
+            print("portability went down — tools/portability-baseline lowered to match")
+        scan = subprocess.run([str(scanner)], cwd=fw, capture_output=True, text=True)
+        if scan.returncode != 0:
+            undo()
+            print(scan.stdout + scan.stderr, file=sys.stderr)
+            die("the framework's secret scanner refused what would have been copied — nothing was kept")
+    print(f"synced: {len(changed)} copied, {len(stale)} removed ({len(ships)} ship, {len(private)} private). "
+          f"Staged in {fw}, not committed.")
+
+
+if __name__ == "__main__":
+    main()

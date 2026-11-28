@@ -1,0 +1,1221 @@
+#!/usr/bin/env python3
+"""moses-drift — compare what Moses DECLARES about himself against what is actually running.
+
+    moses-drift            report only disagreements; silence means they agree
+    moses-drift --all      show every check, agreeing or not
+
+WHY THIS EXISTS. The operator, 2026-08-22: "I just don't get why we're still finding things so very wrong
+with Moses." Nothing was wrong with the mechanisms. Every surprise that day was a DECLARATION that
+nothing compared against reality, and then quoted as fact:
+
+  * the roster said Builder was "parked - needs a model" — he had been pushing to master since Aug 8
+  * memory named the roster /etc/moses/personas.json — that path has never existed
+  * the roster in the source tree was three weeks stale and had no Health in it
+  * mcp_server.py in the source tree served 16 tools; the running server served 34
+  * TWO Moses listeners answered Slack for six days, one running week-old code
+
+`project_status` was built on the right principle — the DISAGREEMENT between declared and actual is
+the signal — and nothing applied it to the roster or the infrastructure. This does.
+
+TWO RULES IT KEEPS ABOUT ITSELF:
+  1. A check that could not run says so, and is never counted as agreement. "Couldn't look" and
+     "looked and found nothing" are different facts; collapsing them is the failure this whole day
+     was made of.
+  2. It reports disagreements only. A wall of green is a wall nobody reads, and the finding gets
+     lost in it.
+"""
+from __future__ import annotations
+
+import sys as _sys, pathlib as _pl  # noqa: E401
+_sys.path.insert(0, str(_pl.Path(__file__).resolve().parent / "lib"))
+import moses_env as _env  # noqa: E402 — whose home, where Moses lives, the operator's settings
+import persona as _persona  # noqa: E402 — persona display names come from the roster, by id
+import datetime as _dt
+import hashlib
+import json
+import os
+import pwd
+import re
+import subprocess
+import time
+import sys
+from pathlib import Path
+
+# From moses_env, which also reads the settings file: since MF8 the tracker lives in moses-data, and the
+# corpus copy beside the notes stopped changing at the cutover (2026-11-06).
+REGISTRY = _env.REGISTRY
+ROSTER = Path(os.environ.get("MOSES_ROSTER", str(Path.home() / ".config" / "moses" / "roster.json")))
+SRC = Path(os.environ.get("MOSES_SRC") or _env.ROOT / "agent")
+DEPLOYED = Path(os.environ.get("MOSES_DEPLOYED", "/opt/moses"))
+MCP_URL = _env.setting("MOSES_MCP_URL", "http://127.0.0.1:8765/mcp")
+USER_ENV = {**os.environ, "XDG_RUNTIME_DIR": os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")}
+
+DRIFT: list[tuple[str, str]] = []      # (what, detail)
+BLIND: list[tuple[str, str]] = []      # (what, why it could not be checked)
+OFFERS: dict[str, str] = {}             # what -> the moses-fix op that fixes it, offered under the line
+AGREED: list[str] = []
+
+
+def drift(what: str, detail: str, fix: str = "") -> None:
+    DRIFT.append((what, detail))      # a pair, as every reader of DRIFT has always unpacked it
+    if fix:
+        OFFERS[what] = fix
+
+
+# WHAT MOSES CAN FIX HIMSELF, said on the line that reports it (the operator, 2026-11-03): "I'm glad it gets
+# reported, but then I'll read it and just come back to ask you about it when Moses should be able to
+# fix the issue." A drift line that names an op from agent/moses-fix gets an offer under it; the operator
+# answers in the standup thread and Moses runs that op with fix_drift. Only ops moses-fix actually has
+# go here, and moses_fix_offer_test.py checks that the two lists agree.
+FIXES = {
+    "framework-sync": "copy the changes into the public framework, run its tests, commit and publish it",
+    "framework-push": "publish the waiting commit(s) to the public framework on GitHub",
+}
+
+
+def fix_line(op: str) -> str:
+    return (f"↳ I can fix this — {FIXES[op]} (`{op}`; it checks for private topics and secrets first). "
+            "Reply in this thread and I'll do it.")
+def blind(what: str, why: str) -> None: BLIND.append((what, why))
+def agreed(what: str) -> None: AGREED.append(what)
+
+
+def sh(argv: list[str], env=None) -> tuple[int, str]:
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=30, env=env)
+        return p.returncode, ((p.stdout or "") + (p.stderr or "")).strip()
+    except Exception as e:                                        # noqa: BLE001
+        return 127, f"{type(e).__name__}: {e}"
+
+
+
+def _our_unit_names() -> set[str]:
+    """Units this box runs on Moses's behalf — derived from the roster plus the moses-* family.
+
+    Never a hardcoded list: a hardcoded list is what made moses-morning the accidental definition of
+    who owed a report.
+    """
+    names = {"moses.service"}
+    try:
+        for p in json.loads(ROSTER.read_text()).get("personas", []):
+            if p.get("id"):
+                names.add(f"{p['id']}.service")
+    except Exception:                                             # noqa: BLE001
+        pass
+    rc, out = sh(["systemctl", "list-unit-files", "moses-*.service", "--no-legend", "--plain"])
+    if rc == 0:
+        names |= {ln.split()[0] for ln in out.splitlines() if ln.strip()}
+    return names
+
+
+def _declared_tools() -> set[str]:
+    """READ_TOOLS + ACT_TOOLS, parsed as PYTHON.
+
+    The first version used a regex and pulled the inline comments in with the names, then reported
+    whole sentences as tools the server was missing. A list literal is code; read it as code.
+    """
+    import ast
+    tree = ast.parse((SRC / "conversation.py").read_text())
+    out: set[str] = set()
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        for tgt in node.targets:
+            if isinstance(tgt, ast.Name) and tgt.id in ("READ_TOOLS", "ACT_TOOLS"):
+                for el in getattr(node.value, "elts", []):
+                    if isinstance(el, ast.Constant) and isinstance(el.value, str):
+                        out.add(el.value)
+    return out
+
+
+# ── 1. The same unit running in BOTH scopes ─────────────────────────────────────
+# Two Moses listeners answered Slack for six days. systemd will happily run a system unit and a user
+# unit of the same name; nothing warns you, and both hold a Socket Mode connection.
+def check_duplicate_units() -> None:
+    rc_s, out_s = sh(["systemctl", "list-units", "--type=service", "--state=running",
+                      "--no-legend", "--plain"])
+    rc_u, out_u = sh(["systemctl", "--user", "list-units", "--type=service", "--state=running",
+                      "--no-legend", "--plain"], env=USER_ENV)
+    if rc_s != 0:
+        return blind("duplicate units", "could not list system units")
+    if rc_u != 0:
+        # The exact trap that hid this for six days: without XDG_RUNTIME_DIR this returns nothing
+        # and looks like "no user units", which is indistinguishable from "no duplicates".
+        return blind("duplicate units", "could not list USER units — is XDG_RUNTIME_DIR set?")
+    names = lambda out: {ln.split()[0] for ln in out.splitlines() if ln.strip()}
+    # OURS ONLY. A user dbus alongside a system dbus is how systemd is meant to work; flagging it
+    # would be a false positive on the very first run, and a checker that cries wolf gets ignored —
+    # which is the failure this file exists to prevent.
+    ours = _our_unit_names()
+    both = {n for n in names(out_s) & names(out_u) if n in ours}
+    if both:
+        drift("the same service is running in BOTH scopes",
+              ", ".join(sorted(both)) + " — system and --user; both will receive everything")
+    else:
+        agreed("no service is running in both system and user scope")
+
+
+# ── 1b. Moses running in TWO ACCOUNTS (MF8) ──────────────────────────────────────
+# After the move to the `moses` account, operator's copies of the units stay installed (disabled) as the
+# rollback. Started again by anything, operator's listener and moses's would both hold a Socket Mode
+# connection and answer everything twice — and check_duplicate_units cannot see it: it compares the
+# system manager with ONE user manager. Processes are visible across accounts, so ask the kernel.
+def _listener_owners() -> list[str]:
+    import pwd as _pwd
+    owners = []
+    for p in Path("/proc").iterdir():
+        if not p.name.isdigit():
+            continue
+        try:
+            argv = (p / "cmdline").read_bytes().split(b"\0")
+            if any(a.endswith(b"agent/listener.py") for a in argv):
+                owners.append(_pwd.getpwuid(p.stat().st_uid).pw_name)
+        except (OSError, KeyError):
+            continue
+    return owners
+
+
+def check_one_listener() -> None:
+    owners = _listener_owners()
+    if not owners:
+        return blind("one listener", "no Moses listener process is running (see 'answers')")
+    if len(set(owners)) > 1:
+        drift("Moses's listener is running in more than one account",
+              f"{', '.join(sorted(set(owners)))} — both answer Slack; stop the one that should not run",
+              "stop and disable the copy in the account Moses no longer runs as")
+    else:
+        agreed(f"Moses's listener runs in one account ({owners[0]})")
+
+
+def deployment_is_live() -> bool | None:
+    """Does anything actually execute out of DEPLOYED? True/False, or None when it cannot be asked.
+
+    Since 2026-09-02 the listener is a user unit running its SOURCE directly, so /opt/moses is a
+    leftover. Every check that compares against it has to ask this first or it reports the same
+    non-finding every morning — and this instrument is the only thing watching for real drift, so a
+    daily false alarm is how it gets ignored. None (not False) when systemctl cannot answer:
+    could-not-ask is not not-running.
+    """
+    rc, execstart = sh(["systemctl", "--user", "show", "moses.service", "-p", "ExecStart", "--value"],
+                       env=USER_ENV)
+    if rc == 0 and execstart:
+        return str(DEPLOYED) in execstart
+
+    # SYSTEMD IS NOT THE ONLY PLACE THIS IS WRITTEN DOWN, and asking it is the half that depends on
+    # who is running. `systemctl --user` as ROOT talks to root's own manager, not the operator's, so
+    # it cannot answer — and the standup IS root (moses-morning is a system unit). This returned
+    # None, callers correctly refused to treat could-not-ask as not-running, and the 08:00 report
+    # named eleven modules as missing from /opt/moses — a directory deleted on purpose on
+    # 2026-09-02. Every morning for a week, in the one report the operator reads.
+    #
+    # The unit FILE says the same thing and any user can read it. Same fix as user_unit_dir() below,
+    # for the same reason: the answer must not depend on who asked. None is still returned when
+    # BOTH sources are unavailable, because could-not-ask must never become not-running.
+    try:
+        text = (user_unit_dir() / "moses.service").read_text()
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("ExecStart="):
+            return str(DEPLOYED) in line
+    return None
+
+
+# ── 2. Deployed code vs the source it was deployed from ─────────────────────────
+def check_deployed_matches_source() -> None:
+    """Compare what /opt HAS, not what the source tree contains.
+
+    The first version demanded that every source module also exist at /opt, and called a missing one
+    "never deployed". That premise was wrong: project_status.py is source the deployment does not
+    install — the root-owned `moses` CLI runs it straight from the agent tree — so fixing it produced
+    a red check that no correct action could clear. A guard that fires on correct work gets switched
+    off, and a switched-off guard protects nothing.
+
+    So: compare the names present in BOTH, and report separately the modules at /opt with no source
+    at all. Those are the genuinely dangerous ones — nobody can rebuild them, and nothing says
+    whether anything still runs them.
+    """
+    # ONLY COMPARE A COPY SOMETHING ACTUALLY RUNS. Once the listener moved to a user unit running
+    # the SOURCE directly, /opt/moses became a leftover nothing executes — and this check would have
+    # reported "deployed code differs from source" every morning, forever, about a directory that no
+    # longer matters. A guard that fires on correct work gets switched off, and this one is the only
+    # thing watching for real deploy drift.
+    if deployment_is_live() is False:
+        return agreed(f"nothing runs from {DEPLOYED} any more — the listener runs its source directly")
+
+    if not DEPLOYED.is_dir():
+        return blind("deployed vs source", f"{DEPLOYED} is not readable")
+
+    src = {f.name: f for f in SRC.glob("*.py") if not f.name.endswith("_test.py")}
+    dep = {f.name: f for f in DEPLOYED.glob("*.py")}
+
+    stale = [n for n in sorted(src.keys() & dep.keys())
+             if src[n].read_bytes() != dep[n].read_bytes()]
+    if stale:
+        drift("deployed code differs from source",
+              ", ".join(stale) + f" — {DEPLOYED} is what actually runs")
+
+    orphans = sorted(dep.keys() - src.keys())
+    if orphans:
+        drift("deployed code with no source",
+              ", ".join(orphans) + f" in {DEPLOYED} — nothing can rebuild these, "
+              "and nothing here says whether anything still runs them")
+
+    if not stale and not orphans:
+        agreed(f"all {len(src.keys() & dep.keys())} deployed modules match their source")
+
+
+# ── 3. A persona's declared status against its own preflight ────────────────────
+# The roster said Builder was parked and needed a model. `builder doctor` was all green and he had
+# pushed to master. A status line is a claim; a preflight is evidence.
+PREFLIGHT = {"builder": [str(_env.ROOT / "builder/bin/builder"), "doctor"]}
+
+
+def check_declared_status() -> None:
+    try:
+        personas = json.loads(ROSTER.read_text()).get("personas", [])
+    except Exception as e:                                        # noqa: BLE001
+        return blind("declared status", f"cannot read {ROSTER}: {type(e).__name__}")
+    # ASSERT THE SWEEP, not just the verdict. The first version `continue`d past every persona whose
+    # status looked fine, so the check reported nothing at all — neither drift, nor agreement, nor
+    # "could not look". A check that vanishes when it passes is indistinguishable from one that was
+    # never wired up, which is how a stale roster line survived for two weeks.
+    swept, unverifiable = 0, []
+    for p in personas:
+        pid, status = p.get("id", ""), (p.get("status") or "")
+        claims_broken = any(w in status.lower() for w in ("parked", "needs a", "not built", "disabled"))
+        argv = PREFLIGHT.get(pid)
+        if claims_broken and not argv:
+            unverifiable.append(f"{pid} (\"{status}\")")
+        if not (claims_broken and argv):
+            continue
+        swept += 1
+        if not Path(argv[0]).exists():
+            blind(f"{pid} status", f"no preflight at {argv[0]} to contradict it")
+            continue
+        rc, out = sh(argv)
+        if rc == 0:
+            drift(f"{pid} is declared \"{status}\"",
+                  f"but `{Path(argv[0]).name} {argv[1]}` passes — the declaration is stale")
+        else:
+            agreed(f"{pid}'s declared status matches its preflight")
+    if unverifiable:
+        blind("declared status", "no preflight exists to test these claims: " + ", ".join(unverifiable))
+    agreed(f"checked {len(personas)} roster entries; {swept} made a testable claim about being broken")
+
+
+# ── 4. Every path the roster names must exist ───────────────────────────────────
+def check_roster_paths() -> None:
+    try:
+        personas = json.loads(ROSTER.read_text()).get("personas", [])
+    except Exception as e:                                        # noqa: BLE001
+        return blind("roster paths", f"cannot read {ROSTER}: {type(e).__name__}")
+    missing = []
+    for p in personas:
+        c = p.get("check") or {}
+        if c.get("type") == "command":
+            argv = c.get("argv") or []
+            if argv and not Path(argv[0]).exists():
+                missing.append(f"{p.get('id')} → {argv[0]}")
+    if missing:
+        drift("a persona's declared check does not exist", "; ".join(missing))
+    else:
+        agreed("every declared check command exists on disk")
+
+
+# ── 5. The conversation allowlist against the tools the server really serves ────
+# READ_TOOLS is a list of names in a file. If the server stops serving one, Moses is told he may
+# call something that is not there — and if it serves something new, nobody notices.
+def check_tool_allowlist() -> None:
+    payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    # The server wants a key (2026-11-06). This runs as the operator, so it uses the operator key the
+    # server publishes; the header goes to curl through stdin (-H @-), never on argv.
+    import mcp_key
+    key = (mcp_key.load("operator", _env.CONFIG, _env.PEER_STATE or _env.STATE)
+           or mcp_key.load("listener", _env.CONFIG, _env.STATE))
+    if not key:
+        return blind("tool allowlist", "no Moses MCP key readable by this account, so the server could not be asked")
+    try:
+        r = subprocess.run(["curl", "-s", "-m", "15", "-X", "POST", MCP_URL, "-H", "@-",
+                            "-H", "Content-Type: application/json",
+                            "-H", "Accept: application/json, text/event-stream", "-d", payload],
+                           input=f"Authorization: Bearer {key}\n", capture_output=True, text=True, timeout=30)
+        rc, out = r.returncode, r.stdout
+    except (OSError, subprocess.TimeoutExpired) as e:
+        rc, out = 1, str(e)
+    if rc != 0 or '"tools"' not in out:
+        return blind("tool allowlist", f"MCP server at {MCP_URL} did not answer"
+                     + (" (it refused the key)" if '"unauthorized"' in out else ""))
+    live = set()
+    for line in out.splitlines():
+        line = line.removeprefix("data: ").strip()
+        if line.startswith("{"):
+            try:
+                for t in json.loads(line)["result"]["tools"]:
+                    live.add(t["name"])
+            except Exception:                                     # noqa: BLE001
+                pass
+    if not live:
+        return blind("tool allowlist", "could not parse the server's tool list")
+    try:
+        declared = _declared_tools()
+    except Exception as e:                                        # noqa: BLE001
+        return blind("tool allowlist", f"cannot read conversation.py: {type(e).__name__}: {e}")
+    if not declared:
+        return blind("tool allowlist", "found no tool lists in conversation.py to compare")
+    dangling = {d for d in declared if d and not d.startswith("#")} - live
+    if dangling:
+        drift("Moses is allowed tools the server does not serve", ", ".join(sorted(dangling)))
+    else:
+        agreed(f"every allowlisted tool exists on the server ({len(live)} served)")
+
+
+
+# ── 6. Does the prompt agree with the tools he is actually given? ───────────────
+# 2026-08-22: `builder_start` was granted and shipped, and the system prompt still said "Everything
+# you can reach is read-only. You cannot start a build." Moses obeyed the prompt and told the operator he
+# could not dispatch Builder. The turn log showed `"tools": []` — he never tried. A capability the
+# prompt denies is a capability that does not exist.
+def check_prompt_matches_tools() -> None:
+    try:
+        conv = (SRC / "conversation.py").read_text()
+    except Exception as e:                                        # noqa: BLE001
+        return blind("prompt vs tools", f"cannot read conversation.py: {type(e).__name__}")
+    try:
+        import ast
+        tree = ast.parse(conv)
+        act = set()
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == "ACT_TOOLS" for t in node.targets):
+                act = {e.value for e in getattr(node.value, "elts", [])
+                       if isinstance(e, ast.Constant) and isinstance(e.value, str)}
+    except Exception as e:                                        # noqa: BLE001
+        return blind("prompt vs tools", f"cannot parse ACT_TOOLS: {type(e).__name__}")
+
+    # READ THE PROMPT, NOT THE FILE. The first version grepped the whole source and fired on the
+    # COMMENT explaining this very bug, which quotes the old sentence verbatim. A checker that
+    # flags its own documentation is a false positive, and false positives are what get a checker
+    # switched off.
+    try:
+        prompt_text = ""
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == "SYSTEM" for t in node.targets):
+                if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                    prompt_text = node.value.value
+        # The capability paragraph is generated per turn, so include what it can produce.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_conv_probe", SRC / "conversation.py")
+        # Not imported — executing it would start clients. The generated text is checked by its own
+        # test; here we only need the static half.
+    except Exception as e:                                        # noqa: BLE001
+        return blind("prompt vs tools", f"cannot extract SYSTEM: {type(e).__name__}")
+    if not prompt_text:
+        return blind("prompt vs tools", "could not find the SYSTEM prompt to read")
+
+    denials = ["everything you can reach is read-only", "you cannot start a build",
+               "you are talking, not acting", "you cannot .{0,30}run a command"]
+    import re
+    hits = [d for d in denials if re.search(d, prompt_text, re.I)]
+    if act and hits:
+        drift("the prompt denies capabilities the allowlist grants",
+              f"ACT_TOOLS has {len(act)} tools ({', '.join(sorted(act))}) but the prompt still says: "
+              + "; ".join(hits))
+    elif not act:
+        agreed("no act tools granted, so no prompt contradiction is possible")
+    else:
+        agreed(f"the prompt does not contradict the {len(act)} granted act tools")
+
+
+
+# ── 7. IS ANYTHING RUNNING THAT NOBODY WROTE DOWN? ──────────────────────────────
+#
+# THE INVERSION, and it is the whole reason this check exists. Every other mechanism here — and
+# `arch_check.py` too — validates CLAIMS THE DOCS MAKE. arch_check says so in its own output:
+# "A component nobody documented is invisible to it — no checker can find those." That sentence was
+# written, was true, and named the exact hole nobody then closed.
+#
+# 2026-08-22: `moses-dashboard` — a web service on projects.example.org — appeared in no
+# architecture document at all. It was built days earlier, and the omission survived because
+# everything we had asked "are the written things still true" and nothing asked "is anything here
+# unwritten". The operator: "You build something, it gets documented SOMEWHERE that then gets CHECKED by
+# you, Moses, Builder, everybody before any of you does anything."
+#
+# So this ENUMERATES what is running rather than being handed a list — a list would have the same
+# blind spot one level up, since a component missing from the list is invisible exactly like a
+# component missing from the doc.
+# HAND-WRITTEN architecture only. `infrastructure.md` is deliberately NOT here: it is GENERATED
+# daily by moses-inventory from the running system, so it lists everything automatically and can
+# never show a gap. Counting it as documentation would make this check pass on the very thing it
+# exists to find — it already listed moses-dashboard while no architecture doc mentioned it.
+# Moses's own, plus the operator's other projects from MOSES_ARCH_DOCS (space-separated paths).
+ARCH_DOCS = [
+    str(_env.ROOT / "agent/docs/ARCHITECTURE.md"),
+    str(_env.ROOT / "builder/repo/docs/ARCHITECTURE.md"),
+    *_env.setting("MOSES_ARCH_DOCS").split(),
+]
+
+# Things systemd runs for a desktop session, not things we built. Named explicitly so the list of
+# exclusions is auditable — a prefix rule would silently swallow something of ours one day.
+# WHOSE SERVICE IS IT? Derived from where the unit file lives, never from a list of names.
+#   /usr/lib/systemd/...   the distribution's — not ours to document
+#   /etc/systemd/system    installed here on purpose
+#   /home/operator/.config     a user unit we wrote
+# The first version carried an exclusion list of desktop daemons and flagged 23 OS services on its
+# first run. An exclusion list is the same disease this file treats: something new arrives, nobody
+# adds it, and the checker shouts about the wrong thing until it gets ignored.
+def _is_ours(unit: str, user: bool) -> bool:
+    argv = ["systemctl"] + (["--user"] if user else []) + ["show", unit, "-p", "FragmentPath", "--value"]
+    rc, path = sh(argv, env=USER_ENV if user else None)
+    if rc != 0 or not path.strip():
+        return False
+    return not path.strip().startswith("/usr/lib/")
+
+
+# EVERY PROJECT'S OWN ARCHITECTURE DOC (commandment V), found rather than listed. MOSES_ARCH_DOCS was a
+# hand-kept list, so a project started after it was written never joined it: the listings page ran for
+# five days reported here as "in no architecture document" — true, and unfixable from this side, because
+# even a doc in its own repo would not have been read. The operator, 2026-10-22: "EVERY project needs
+# documentation — that is absolute failure."
+PROJECTS_DIR = Path(_env.setting("MOSES_PROJECTS_DIR") or _env.ROOT.parent)
+ARCH_NAMES = ("docs/ARCHITECTURE.md", "agent/docs/ARCHITECTURE.md")
+
+
+def project_repos() -> dict[str, Path]:
+    """Every project with code: each git repository directly under PROJECTS_DIR (its own .git
+    directory — a worktree's .git is a file and is the same project), plus every tracker project whose
+    `repo` is a local folder."""
+    found: dict[str, Path] = {}
+    try:
+        for d in sorted(PROJECTS_DIR.iterdir()):
+            if (d / ".git").is_dir():
+                found[d.name] = d
+    except OSError:
+        pass
+    try:
+        for p in json.loads(Path(REGISTRY).read_text()).get("projects", []):
+            repo = os.path.expanduser(str(p.get("repo") or "").strip())
+            if repo.startswith("/") and Path(repo).is_dir() and Path(repo) not in found.values():
+                found[p.get("id") or Path(repo).name] = Path(repo)
+    except (OSError, ValueError):
+        pass
+    return found
+
+
+def arch_doc(repo: Path) -> Path | None:
+    return next((repo / n for n in ARCH_NAMES if (repo / n).is_file()), None)
+
+
+def arch_corpus() -> tuple[str, bool]:
+    """All architecture text, lowercased: the listed docs and every project's own. (text, read any?)"""
+    corpus, read_any = "", False
+    docs = [Path(d) for d in ARCH_DOCS] + [d for d in (arch_doc(r) for r in project_repos().values()) if d]
+    for d in dict.fromkeys(docs):
+        try:
+            corpus += d.read_text(errors="ignore").lower()
+            read_any = True
+        except Exception:                                         # noqa: BLE001
+            continue
+    return corpus, read_any
+
+
+def check_projects_documented() -> None:
+    """Every project with code carries docs/ARCHITECTURE.md. One drift line per project without one."""
+    repos = project_repos()
+    if not repos:
+        return blind("projects documented", f"found no project repositories under {PROJECTS_DIR}")
+    missing = sorted(name for name, repo in repos.items() if not arch_doc(repo))
+    for name in missing:
+        drift(f"a project with no architecture document: {name}",
+              f"{repos[name]} has no docs/ARCHITECTURE.md — every project carries one (commandment V)")
+    if not missing:
+        agreed(f"all {len(repos)} projects with code carry an architecture document")
+
+
+def check_undocumented_components() -> None:
+    corpus, read_any = arch_corpus()
+    if not read_any:
+        return blind("undocumented components", "could not read any architecture document")
+
+    rc, out = sh(["systemctl", "--user", "list-units", "--type=service", "--state=running",
+                  "--no-legend", "--plain"], env=USER_ENV)
+    if rc != 0:
+        return blind("undocumented components",
+                     "could not list user services — is XDG_RUNTIME_DIR set?")
+    rc2, out2 = sh(["systemctl", "list-units", "--type=service", "--state=running",
+                    "--no-legend", "--plain"])
+    if rc2 != 0:
+        return blind("undocumented components", "could not list system services")
+
+    running = set()
+    for text, user in ((out, True), (out2, False)):
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            unit = line.split()[0]
+            name = unit.removesuffix(".service")
+            if name.startswith(("systemd-", "user@", "session-", "dbus-")):
+                continue
+            if _is_ours(unit, user):
+                running.add(name)
+
+    missing = sorted(n for n in running if n.lower() not in corpus)
+    if missing:
+        drift("running, but in no architecture document",
+              ", ".join(missing) + " — built and never written down; nothing else here can see them")
+    else:
+        agreed(f"all {len(running)} of our running services appear in an architecture document")
+
+
+# ── 8. One copy of each module, across both trees ───────────────────────────────
+# mcp_server.py existed in the agent tree AND the MCP tree, 393 lines apart. The agent copy served 16
+# tools; the process served 34 — and the source is what gets read when someone asks what Moses can
+# do, so Moses was twice described as lacking tools he had had for weeks. Three more modules were
+# duplicated byte-for-byte, which is the same trap with the timer not yet expired.
+#
+# Worse, an installer still copied the stale copy over the live one. That is not drift waiting to
+# happen; it is a downgrade waiting for someone to run a script that already ran once before.
+def check_duplicate_modules() -> None:
+    trees = [SRC, Path(os.environ.get("MOSES_MCP_SRC") or _env.ROOT / "mcp")]
+    missing = [t for t in trees if not t.is_dir()]
+    if missing:
+        blind("duplicate modules", f"tree not found: {', '.join(str(m) for m in missing)}")
+        return
+    seen: dict[str, list[Path]] = {}
+    for t in trees:
+        for f in t.glob("*.py"):
+            if f.name.endswith("_test.py"):
+                continue
+            seen.setdefault(f.name, []).append(f)
+    dupes = {n: ps for n, ps in seen.items() if len(ps) > 1}
+    if not dupes:
+        agreed(f"one copy of each module across {len(trees)} trees")
+        return
+    for name, paths in sorted(dupes.items()):
+        bodies = {p.read_bytes() for p in paths}
+        same = "identical today, which is the trap, not the reassurance" if len(bodies) == 1 \
+            else "AND THEY DIFFER — one of them is being read by somebody"
+        drift("the same module in two trees",
+              f"{name} — {', '.join(str(p) for p in paths)} ({same})")
+
+
+# ── 9. The tracked systemd units vs the ones systemd actually reads ─────────────
+# The repo tracked exactly two unit files and both were wrong: pre-migration copies still pointing at
+# /opt/moses/mcp_server.py, from before the MCP server became a user service. The sixteen units that
+# were really running were tracked nowhere. A stale unit in a repo answers the question confidently,
+# which is worse than not answering it.
+def user_unit_dir() -> Path:
+    """Where the user units actually live — the REPO OWNER's home, not the caller's.
+
+    This used `Path.home()`, which is correct when the operator runs the check by hand and wrong every
+    single morning: the 08:00 standup is a SYSTEM unit, so it runs as root, `Path.home()` resolved
+    to /root, and six user units that were running perfectly well were reported as "the repo
+    describes a unit systemd does not have". That went out to the ops channel daily from 24 August
+    and was believed by nobody, which is the expensive part — a drift report that cries wolf is one
+    people stop reading, and this one is the only thing watching for real drift.
+
+    Derived from who owns the source tree rather than hardcoding a username, so the check is right
+    whoever runs it and does not have to be edited if the framework is used by someone else.
+    """
+    try:
+        return Path(pwd.getpwuid(SRC.stat().st_uid).pw_dir) / ".config/systemd/user"
+    except (KeyError, OSError):
+        return Path.home() / ".config/systemd/user"
+
+
+def check_production_personas() -> None:
+    """Do the ON-DEMAND persona tools actually reach production?
+
+    THIS IS THE CHECK THAT DID NOT EXIST. Finance and Support answer two ways: a scheduled report,
+    which the standup already verifies over curl, and an on-demand MCP tool, which goes through
+    mcp/personas.py over Python's urllib. Cloudflare blocks `Python-urllib` by name, so from the day
+    the domain moved (20 August 2026) every on-demand answer — including every question about money
+    — was "production answered HTTP 403", while the scheduled half stayed green and nobody was any the
+    wiser for six days.
+
+    So it calls the REAL client rather than repeating its request here. A copy of the request would
+    have kept passing while the thing it stands for was broken, which is exactly the failure being
+    guarded against.
+    """
+    app_url = os.environ.get("MOSES_APP_URL") or os.environ.get("PRODUCT_APP_URL") or ""
+    if not app_url.strip() or not (os.environ.get("CRON_SECRET") or "").strip():
+        blind("the production-backed persona tools",
+              "MOSES_APP_URL (or PRODUCT_APP_URL) / CRON_SECRET are not in this environment")
+        return
+    personas_py = SRC.parent / "mcp"
+    if not (personas_py / "personas.py").is_file():
+        blind("the production-backed persona tools", f"{personas_py}/personas.py is not there")
+        return
+    sys.path.insert(0, str(personas_py))
+    try:
+        import personas                                     # noqa: PLC0415 — optional, by design
+        personas.fetch("support", hours=1)
+        agreed(f"{_persona.name_of('finance')} and {_persona.name_of('support')} can still reach production on demand")
+    except Exception as e:                                  # noqa: BLE001 — any failure is the point
+        drift("a persona tool cannot reach production",
+              f"{type(e).__name__}: {str(e)[:200]}")
+    finally:
+        sys.path.remove(str(personas_py))
+
+
+def check_tracked_units() -> None:
+    tracked_dir = SRC / "systemd"
+    if not tracked_dir.is_dir():
+        blind("tracked systemd units", f"{tracked_dir} does not exist")
+        return
+    pairs: list[tuple[Path, Path]] = []
+    for f in tracked_dir.glob("*.service"):
+        pairs.append((f, user_unit_dir() / f.name))
+    for f in tracked_dir.glob("*.timer"):
+        pairs.append((f, user_unit_dir() / f.name))
+    for f in tracked_dir.glob("*.path"):                 # moses-pull.path: what takes a push live
+        pairs.append((f, user_unit_dir() / f.name))
+    for f in (tracked_dir / "system").glob("*"):
+        if f.suffix in (".service", ".timer"):
+            pairs.append((f, Path("/etc/systemd/system") / f.name))
+
+    # MF8 (2026-11-06): some units run as the agent account, whose home this account cannot read. That
+    # account says what it has in units.json (moses-pull writes it every run). Without this, every unit
+    # that moved read as "not installed" or as the operator's switched-off leftover, eleven lines a
+    # morning from 2026-11-06 until 2026-11-13, and real drift in the agent's copies was invisible.
+    agent = agent_units()
+    bad = 0
+    for tracked, installed in pairs:
+        if agent and installed.parent == user_unit_dir() and tracked.name in agent[1]:
+            who, theirs = agent
+            if hashlib.sha256(tracked.read_bytes()).hexdigest() != theirs[tracked.name]:
+                drift("a tracked unit no longer matches what runs",
+                      f"{tracked.name} — {who}'s copy differs from the repo (as {who}'s own units.json says)")
+                bad += 1
+            # The operator's own copy is checked too, unless the move switched it off on purpose.
+            if not installed.exists() or moved_off(installed):
+                continue
+        if not installed.exists():
+            drift("a tracked unit is not installed",
+                  f"{tracked.name} — the repo describes a unit systemd does not have")
+            bad += 1
+        elif tracked.read_bytes() != installed.read_bytes():
+            drift("a tracked unit no longer matches what runs",
+                  f"{tracked.name} — {installed} is what systemd reads")
+            bad += 1
+
+    # The other direction, and the one that actually bit: a unit that runs and is recorded nowhere.
+    # KEYED BY (SCOPE, NAME), NOT NAME ALONE. A name tracked in one scope used to mask an untracked
+    # unit of the same name in the other — and that is not hypothetical: after Moses moved to a user
+    # unit on 2026-09-02, the repo still held the retired SYSTEM moses.service, so the live USER
+    # moses.service counted as "recorded" and this half of the check never mentioned it. The unit
+    # that actually runs Moses was untracked for a day and the instrument said nothing.
+    have = {(("system" if "/etc/systemd/system" in str(inst) else "user"), t.name)
+            for t, inst in pairs}
+    for scope, d in (("user", user_unit_dir()), ("system", Path("/etc/systemd/system"))):
+        if not d.is_dir():
+            continue
+        for f in sorted(d.glob("moses*")):
+            if f.is_symlink() or f.suffix not in (".service", ".timer"):
+                continue
+            if (scope, f.name) not in have:
+                drift("a running unit is recorded nowhere",
+                      f"{f.name} ({scope}) has no copy in {tracked_dir}")
+                bad += 1
+    if agent:
+        for name in sorted(agent[1]):
+            if name.startswith("moses") and ("user", name) not in have:
+                drift("a running unit is recorded nowhere",
+                      f"{name} ({agent[0]}'s) has no copy in {tracked_dir}")
+                bad += 1
+    if not bad:
+        whose = f", {len([t for t, _ in pairs if t.name in agent[1]])} of them as {agent[0]} runs them" if agent else ""
+        agreed(f"{len(pairs)} systemd units match their tracked copies{whose}")
+
+
+UNITS_STALE = 2 * 3600  # moses-pull writes units.json every run, at least every 15 minutes
+
+
+def moved_off(installed: Path) -> bool:
+    """Did the MF8 move switch this copy of the operator's off (mf8-moved.conf on it or on its timer)?"""
+    d = installed.parent
+    return any((d / f"{n}.d" / "mf8-moved.conf").exists()
+               for n in (installed.name, installed.with_suffix(".timer").name))
+
+
+def agent_units(now: float | None = None):
+    """(account, {unit file: sha256}) from the agent account's own units.json, or None.
+
+    None, said as blind, when there is no agent account or its report is missing or old: then the
+    units it runs were not looked at, and the check falls back to this account's folder alone.
+    """
+    if _env.PEER_STATE is None:
+        return None
+    raw = _env.read_peer("units.json")
+    if raw is None:
+        blind("the units the agent account runs", "it has written no units.json (moses-pull writes it)")
+        return None
+    try:
+        doc = json.loads(raw)
+        age = (now or time.time()) - float(doc["written"])
+        units = {str(k): str(v) for k, v in dict(doc["units"]).items()}
+    except (ValueError, KeyError, TypeError):
+        blind("the units the agent account runs", "units.json is not a report this understands")
+        return None
+    if age > UNITS_STALE:
+        blind("the units the agent account runs", f"units.json is {int(age // 3600)}h old: moses-pull is not running")
+        return None
+    return doc.get("account") or "the agent", units
+
+
+# ── 10. The activity cross-check must not be silently blind ────────────────────
+# project_status exists to compare a project's DECLARED state against what actually happened, and
+# transcript activity is half of "what actually happened". It pointed the database path at its own
+# directory, which is the agent tree; the index is built and read by the MCP tree. It had therefore
+# never found the file. Every project reported "activity: no transcript index" — a caption that reads
+# exactly like a finding — while the database held 75 sessions.
+#
+# The lesson is not the path. It is that a miss returned a caption instead of raising, so the tool
+# went on answering confidently with half its evidence missing. This makes that condition loud.
+def check_activity_index() -> None:
+    import sqlite3
+    db = Path(os.environ.get("MOSES_TRANSCRIPT_DB") or _env.ROOT / "mcp/transcripts.db")
+    if not db.exists():
+        drift("the project activity cross-check is blind",
+              f"{db} does not exist — project_status will report 'no transcript index' for everything")
+        return
+    try:
+        with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as c:
+            n = c.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+    except Exception as e:                                        # noqa: BLE001
+        blind("project activity index", f"{db} unreadable: {type(e).__name__}: {e}")
+        return
+    if n == 0:
+        drift("the project activity cross-check is blind", f"{db} holds 0 sessions")
+    else:
+        agreed(f"the activity index is readable and holds {n} session(s)")
+
+
+# ── 11 and 12, retired 2026-09-15 ──────────────────────────────────────────────
+# Both read the FILES list in ~/scripts/install-moses-conversation.sh: 11 checked it against /opt/moses,
+# 12 against what listener.py imports. They caught real misses (budget.py, attachments.py, diagnose.py)
+# while the listener ran from that copy. Since 2026-09-02 it runs the source directly, so no manifest
+# decides what runs, and on 2026-09-15 the installer itself was retired: it started the CLI outside the
+# runner. A check of a list nothing reads is a green light measuring nothing.
+
+# THE CHECKS, ADDRESSABLE BY NAME. Whole-sweep was the only way to run any of these, which made
+# every finding un-re-runnable: on 2026-09-02 the standup reported that /opt/moses differed from
+# source, the operator ran the installer at 08:39, asked Moses to confirm it had landed — and Moses could
+# not, because the only thing that performs that comparison runs once a day at 08:00. He said so
+# honestly and was right, which is worse than useless: the answer was one byte-compare away.
+#
+# A finding nobody can re-check on demand is a finding that has to be believed or ignored. Naming
+# the checks is what turns "wait for tomorrow's standup" into an answer now.
+
+def check_work_is_recorded() -> None:
+    """Did the code move without the registry hearing about it?
+
+    THE FAILURE THIS EXISTS FOR (the operator, 2026-09-03): asked what was on today's list, Claude grepped
+    a chat log for it instead of reading the registry, because the registry had never been told.
+    One item — blog write access — was recorded in no system at all, and one Moses idea still asked
+    someone to reconcile /opt/moses, which stopped existing when the listener moved to a user unit.
+    His words: "it's mostly fixed but still a problem through day to day interactions."
+
+    The registry is not wrong because anybody neglected it. It is wrong because updating it was an
+    act of memory, and every other declaration in this estate that depended on memory has already
+    drifted. So this measures the one thing that cannot be forgotten — commits — against the one
+    thing that can.
+
+    A GRACE WINDOW, ON PURPOSE. Work landing and being filed are not simultaneous, and a check that
+    fires while someone is mid-session is a check they will switch off. Nothing is reported until a
+    commit has stood unrecorded for GRACE_HOURS, which puts the first mention at the next morning
+    run rather than ten minutes after a push.
+    """
+    GRACE_HOURS = 12
+    STALE_DAYS = 21
+    try:
+        reg = json.loads(REGISTRY.read_text(encoding="utf-8"))
+    except Exception as e:                                          # noqa: BLE001
+        return blind("work vs registry", f"cannot read {REGISTRY}: {type(e).__name__}")
+
+    now = _dt.datetime.now()
+    checked = unlinked = 0
+    for proj in reg.get("projects", []):
+        repo = proj.get("repo")
+        if not repo:
+            # Only an ACTIVE project owes a repo. An idea or a piece of infrastructure work
+            # legitimately has no checkout, and a permanent "could not check" line for each of them
+            # every morning is the wall of green this tool refuses to print, wearing the other
+            # color. Nine standing lines would bury the one that means something.
+            if proj.get("status") == "active":
+                unlinked += 1
+            continue
+        rp = Path(repo)
+        if not (rp / ".git").exists():
+            blind(f"{proj['id']} repo", f"{repo} is not a git checkout")
+            continue
+        try:
+            out = subprocess.run(["git", "-C", repo, "log", "-1", "--format=%ct%x09%s"],
+                                 capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.SubprocessError) as e:
+            blind(f"{proj['id']} repo", f"git failed: {type(e).__name__}")
+            continue
+        if out.returncode != 0 or not out.stdout.strip():
+            blind(f"{proj['id']} repo", "git log returned nothing")
+            continue
+        checked += 1
+        epoch, _, subject = out.stdout.strip().partition("\t")
+        commit_at = _dt.datetime.fromtimestamp(int(epoch))
+        age_h = (now - commit_at).total_seconds() / 3600.0
+
+        lc = (proj.get("last_change") or {}).get("at")
+        recorded_at = None
+        if lc:
+            try:
+                recorded_at = _dt.datetime.fromisoformat(lc)
+            except ValueError:
+                recorded_at = None
+
+        if recorded_at is None:
+            drift(f"{proj['id']}: the registry has never been updated for it",
+                  f"newest commit {commit_at:%Y-%m-%d %H:%M} — \"{subject[:60]}\"")
+        elif commit_at > recorded_at and age_h >= GRACE_HOURS:
+            drift(f"{proj['id']}: code moved, the registry did not",
+                  f"commit {commit_at:%Y-%m-%d %H:%M} \"{subject[:50]}\" is newer than the "
+                  f"entry ({recorded_at:%Y-%m-%d %H:%M})")
+        else:
+            agreed(f"{proj['id']}'s registry entry is no older than its newest commit")
+
+        # The other direction: an entry that CLAIMS to be active while nothing has moved either
+        # side. Declared status is the thing this whole tool exists to distrust.
+        if proj.get("status") == "active":
+            idle_days = min((now - commit_at).days,
+                            (now - recorded_at).days if recorded_at else 10 ** 4)
+            if idle_days >= STALE_DAYS:
+                drift(f"{proj['id']} is declared \"active\"",
+                      f"but nothing has moved in {idle_days} days — neither a commit nor the entry")
+
+    if unlinked:
+        # NOT counted as agreement. A project with no repo declared is one this check is blind to,
+        # and the whole point of the tool is that "could not look" never renders as "looked".
+        blind("work vs registry",
+              f"{unlinked} ACTIVE project(s) declare no repo, so their work cannot be compared")
+    if checked:
+        agreed(f"compared {checked} repo(s) against their registry entries")
+
+
+# ── 14. A milestone that says, in its own title, that it already shipped ───────
+# The recency check above compares TIMESTAMPS: was the registry edited more recently than the last
+# commit. It never reads what the entry SAYS, so a registry can be freshly edited and completely
+# wrong and still report "declared matches actual" — which is what it did while the Projects page
+# showed "Delivery chain: … (SHIPPED 2026-09-04)" sitting UNTICKED, and travel-day mode filed as an
+# idea a day after it shipped. The operator, 2026-09-09: "the Projects page is way off as usual."
+#
+# Judging whether work is really done is not something this can do. A milestone CONTRADICTING ITSELF
+# is, and it needs no judgement: the title says shipped on a date, the box is empty. Deliberately
+# narrow — an uppercase SHIPPED/CLOSED immediately followed by an ISO date — because a guard that
+# fires on correct work gets switched off, and prose about shipping is common in these titles.
+_SHIPPED_IN_TITLE = re.compile(r"\b(SHIPPED|CLOSED)\b\s+(\d{4}-\d{2}-\d{2})")
+
+
+def check_milestone_says_shipped() -> None:
+    try:
+        reg = json.loads(REGISTRY.read_text(encoding="utf-8"))
+    except Exception as e:                                          # noqa: BLE001
+        return blind("milestones vs their own text", f"cannot read {REGISTRY}: {type(e).__name__}")
+
+    scanned, bad = 0, []
+    for proj in reg.get("projects", []):
+        for n, m in enumerate(proj.get("milestones", []), 1):
+            scanned += 1
+            if m.get("done"):
+                continue
+            hit = _SHIPPED_IN_TITLE.search(m.get("title", ""))
+            if hit:
+                bad.append(f"{proj['id']} #{n} says {hit.group(1)} {hit.group(2)} but is not ticked")
+    if bad:
+        drift("a milestone contradicts itself",
+              "; ".join(bad) + " — the entry names a ship date and the box is still empty")
+    else:
+        agreed(f"none of the {scanned} milestones claim a ship date while still open")
+
+
+# THE PUBLIC FRAMEWORK FELL 57 COMMITS BEHIND IN 18 DAYS (found 2026-09-21), and nothing said so:
+# work lands here by restarting a service, and the framework's copy and its push were separate,
+# invisible, optional steps. agent/moses-framework-sync --check measures the first gap; `git` measures
+# the second. Both are read here so the standup says it, rather than someone noticing weeks later.
+_GIT_ANY_OWNER = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "*"}
+
+
+def check_framework_in_step() -> None:
+    fw = Path(_env.setting("MOSES_FRAMEWORK") or _env.ROOT.parent / "moses-framework")
+    sync = _env.ROOT / "agent" / "moses-framework-sync"
+    if not (fw / ".git").exists():
+        return agreed(f"no public framework checkout at {fw} — nothing to keep in step")
+    env = {**os.environ, **_GIT_ANY_OWNER}   # the standup reads this as root; it only reads
+    behind = False
+    rc, out = sh([sys.executable, str(sync), "--check", "--quiet", "--framework", str(fw)], env=env)
+    if rc == 0:
+        agreed(f"the public framework matches this tree ({out.strip().split(': ', 1)[-1]})")
+    elif rc == 1:
+        behind = True
+        drift("the public framework is behind this tree", out.strip(), fix="framework-sync")
+    else:
+        blind("the public framework", f"moses-framework-sync could not compare: {out.strip()[:200]}")
+    rc, out = sh(["git", "-C", str(fw), "rev-list", "--count", "@{upstream}..HEAD"], env=env)
+    if rc != 0:
+        blind("the public framework's push", f"no upstream to compare against: {out.strip()[:120]}")
+    elif out.strip() != "0":
+        # The sync publishes too, so when both are flagged there is one fix to offer, not two.
+        drift("the public framework has commits nobody pushed",
+              f"{out.strip()} commit(s) in {fw} are not on its remote — a push is the only way anyone sees them"
+              + (" (the sync above publishes these too)" if behind else ""),
+              fix="" if behind else "framework-push")
+    else:
+        agreed("every framework commit is on its remote")
+
+
+# CAN HE ANSWER AT ALL? 2026-10-13: Moses's login expired at 20:22. moses-liveness caught it and posted
+# ONE alarm to #ops that evening, and the 08:00 standup said nothing; the operator found out from Peer, who
+# watched five failed replies. "Moses is declared conversational and is not answering" is the plainest
+# drift there is, and the standup prints drift. Read from the probe's own record, not re-probed here: a
+# real model call belongs to moses-liveness, and the standup must never wait on one.
+LIVENESS = _env.STATE / "liveness.json"
+LIVENESS_LOG = _env.STATE / "liveness.jsonl"
+LIVENESS_STALE_S = 90 * 60        # three missed 30-minute probes, the dead-man's own limit
+
+
+def _down_since(verdict: str) -> str:
+    """When the current run of non-healthy verdicts began, from the probe's log; "" if unknown."""
+    try:
+        # moses-liveness runs as the moses account after MF8: read his state, one way, never following a link.
+        # When a peer is set, moses runs the probe and operator's own copy is a frozen leftover (review, round 2).
+        raw = (_env.read_peer("liveness.jsonl") or "") if _env.PEER_STATE else LIVENESS_LOG.read_text()
+        rows = [json.loads(ln) for ln in raw.splitlines() if ln.strip()]
+    except (OSError, ValueError):
+        return ""
+    start = ""
+    for r in rows:
+        if r.get("verdict") == "healthy":
+            start = ""
+        elif not start:
+            start = str(r.get("at") or "")
+    return start
+
+
+def check_moses_answers() -> None:
+    try:
+        raw = _env.read_peer("liveness.json") if _env.PEER_STATE else (LIVENESS.read_text() if LIVENESS.exists() else None)
+        if raw is None:
+            raise FileNotFoundError(LIVENESS)
+        st = json.loads(raw)
+    except FileNotFoundError:
+        return blind("whether Moses can answer", f"no probe record at {LIVENESS}: moses-liveness has never run")
+    except (OSError, ValueError) as e:
+        return blind("whether Moses can answer", f"the probe record is unreadable: {type(e).__name__}")
+    at = str(st.get("at") or "")
+    try:
+        age = (_dt.datetime.now() - _dt.datetime.fromisoformat(at)).total_seconds()
+    except ValueError:
+        return blind("whether Moses can answer", f"the probe record has no usable time ({at!r})")
+    if age > LIVENESS_STALE_S:
+        return blind("whether Moses can answer", f"the last probe was {int(age // 60)} minutes ago ({at}); "
+                     "nobody is checking, which is not the same as healthy")
+    verdict = str(st.get("verdict") or "")
+    if verdict == "healthy":
+        return agreed(f"Moses answered his last probe ({at})")
+    since = _down_since(verdict) or at
+    drift("Moses cannot answer anyone right now",
+          f"{verdict}: {st.get('reason') or 'no reason recorded'} (since {since.replace('T', ' ')[:16]}; "
+          f"last probe {at.replace('T', ' ')[11:16]})")
+
+
+# ── Folders root runs from, or keeps secrets in, must be root's alone (2026-11-06) ───────────────
+# A world-writable folder root executes from is a way to root for every account on the box: anyone can
+# rename the binary and drop their own. iDrive's installer makes its folders 0777 and its services put
+# that back, so one chmod is one observation; this is the check that sees it come back. Configured by
+# the operator, since which folders matter is this machine's business:
+#   MOSES_ROOT_EXEC_DIRS   folders root runs code from: nothing inside may be group/other-writable
+#   MOSES_ROOT_ONLY_DIRS   folders that hold root's secrets: must be root-owned, mode 700, not a link
+def check_root_dirs() -> None:
+    execs = [d for d in _env.setting("MOSES_ROOT_EXEC_DIRS", "").split(":") if d]
+    only = [d for d in _env.setting("MOSES_ROOT_ONLY_DIRS", "").split(":") if d]
+    if not execs and not only:
+        return blind("root-only folders", "MOSES_ROOT_EXEC_DIRS and MOSES_ROOT_ONLY_DIRS are not set")
+    bad = []
+    for d in execs:
+        if not os.path.isdir(d):
+            bad.append(f"{d} is missing"); continue
+        # A folder this account cannot read is pruned, not a blind spot, IF it is root's and shut to
+        # everyone else: nobody but root can reach anything below it, which is the property checked.
+        # One that is unreadable for any other reason still says so.
+        r = subprocess.run(["find", d, "(", "-type", "d", "!", "-readable", "-printf", "SHUT %p\\n", "-prune", ")",
+                            "-o", "(", "-perm", "/022", "!", "-type", "l", "-print", ")"],
+                           capture_output=True, text=True, timeout=60)
+        hits, shut = [], []
+        for line in r.stdout.splitlines():
+            (shut if line.startswith("SHUT ") else hits).append(line.removeprefix("SHUT "))
+        for sd in shut:
+            st = os.lstat(sd)
+            if st.st_uid != 0 or st.st_mode & 0o007 or (st.st_mode & 0o070 and st.st_gid != 0):
+                hits.append(f"{sd} (unreadable here, and not root's alone: {oct(st.st_mode & 0o777)} uid {st.st_uid})")
+        if hits:
+            bad.append(f"{len(hits)} writable by group/other under {d}, e.g. {', '.join(hits[:3])}")
+        if r.returncode != 0 and not hits and not shut:
+            return blind("root-only folders", f"could not read all of {d} ({r.stderr.strip()[:120]})")
+    for d in only:
+        try:
+            st = os.lstat(d)
+        except OSError:
+            bad.append(f"{d} is missing"); continue
+        import stat as _st
+        if _st.S_ISLNK(st.st_mode) or not _st.S_ISDIR(st.st_mode) or st.st_uid != 0 \
+                or (st.st_mode & 0o777) != 0o700:
+            bad.append(f"{d} is {oct(st.st_mode & 0o777)} uid {st.st_uid}, not root 700")
+    if bad:
+        return drift("a folder root runs from or keeps secrets in is not root's alone",
+                     "; ".join(bad) + " — the operator: sudo agent/mf8/mf8-harden.sh shows the fix, --apply does it")
+    agreed(f"{len(execs) + len(only)} root folders are root's alone")
+
+
+SEALED_STALE = 2 * 3600  # moses-creds-check.timer rewrites it hourly
+
+
+def check_sealed_tokens(now: float | None = None) -> None:
+    """The agent account's token files are sealed to the TPM (agent/moses-seal), and none is plaintext.
+
+    Read from the agent's sealed.json, never from its config folder (this account cannot see it). Red
+    when a sealed token's old path holds a plain file again, a link is broken, or a plaintext token file
+    sits beside sealed ones; blind when there is no report or it is old, since then nothing was looked at.
+    """
+    # The agent's own report, never a copy of the operator's: one operator wrote by running moses-seal as
+    # himself would otherwise hide moses's for good (review 2026-11-06). Same rule as the liveness check.
+    raw = _env.read_peer("sealed.json") if _env.PEER_STATE is not None else _env.read_state("sealed.json")
+    if raw is None:
+        return blind("sealed tokens", "the agent has written no sealed.json: sealing is not in use yet "
+                     "(agent/moses-seal plan, run as the agent account, shows what it would seal)")
+    try:
+        doc = json.loads(raw)
+        age = (now or time.time()) - float(doc["written"])
+        seal, plain = dict(doc["sealed"]), dict(doc["plaintext"])
+    except (ValueError, KeyError, TypeError):
+        return blind("sealed tokens", "sealed.json is not a report this understands")
+    if age > SEALED_STALE:
+        return blind("sealed tokens", f"sealed.json is {int(age // 3600)}h old: moses-creds-check.timer is not running")
+    who = doc.get("account", "the agent")
+    broken = {n: s for n, s in seal.items() if s != "ok"}
+    if broken:
+        return drift(f"a sealed token file of {who}'s is not working as sealed",
+                     "; ".join(f"{n}: {s}" for n, s in sorted(broken.items())))
+    if plain and seal:
+        return drift(f"{who} has plaintext token files beside the sealed ones",
+                     ", ".join(f"{n} ({', '.join(k)})" for n, k in sorted(plain.items()))
+                     + " — seal them with agent/moses-seal seal NAME, as the agent account")
+    if plain:
+        return blind("sealed tokens", f"none of {who}'s token files is sealed yet: {', '.join(sorted(plain))}")
+    if not seal:
+        return blind("sealed tokens", f"{who}'s report lists no token file at all, sealed or plain: "
+                     "the wrong folder, or nothing to look at")
+    # What was looked at, and who looked: the agent writes this report about itself.
+    agreed(f"{len(seal)} token .env files of {who}'s are sealed to the TPM and none is plaintext "
+           f"(as {who}'s own hourly report says)")
+
+
+
+def check_operator_login(now: float | None = None) -> None:
+    """The operator's own Claude login on this machine is still signed in.
+
+    WHY (2026-11-13): after MF8 the agent has its own login, kept fresh by the liveness probe, and the
+    operator's is used only by the operator's own weekly jobs. It was signed out on 2026-11-09 and the
+    only sign was a weekly job's line, four days later, that did not say what to do. This runs as the
+    operator (the standup runs it that way) and reads only whether a login is there and when it lapses.
+    """
+    path = Path(os.environ.get("CLAUDE_CONFIG_DIR") or _env.HOME / ".claude") / ".credentials.json"
+    who = pwd.getpwuid(os.getuid()).pw_name
+    try:
+        o = json.loads(path.read_text()).get("claudeAiOauth") or {}
+    except FileNotFoundError:
+        return  # this account never signed in: nothing of its own runs the model
+    except (OSError, ValueError, AttributeError) as e:
+        return blind("the operator's Claude login", f"{path} unreadable: {type(e).__name__}")
+    now = now or time.time()
+    lapses = float(o.get("refreshTokenExpiresAt") or 0) / 1000
+    fix = f"Fix: run `claude auth login` as {who} on this machine."
+    if not o.get("refreshToken") or lapses <= now:
+        since = _dt.datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+        return drift(f"{who}'s own Claude login on this machine is signed out",
+                     f"since about {since}; anything that starts the model as {who} fails until it is signed in again. {fix}")
+    if lapses - now < 3 * 86400:
+        return drift(f"{who}'s own Claude login on this machine lapses soon",
+                     f"on {_dt.datetime.fromtimestamp(lapses):%Y-%m-%d %H:%M} unless it is used before then. {fix}")
+    agreed(f"{who}'s own Claude login on this machine is signed in until at least "
+           f"{_dt.datetime.fromtimestamp(lapses):%Y-%m-%d}")
+
+
+CHECKS = {
+    "answers": check_moses_answers,
+    "units": check_duplicate_units,
+    "one-listener": check_one_listener,
+    "deployed": check_deployed_matches_source,
+    "status": check_declared_status,
+    "roster": check_roster_paths,
+    "allowlist": check_tool_allowlist,
+    "prompt": check_prompt_matches_tools,
+    "components": check_undocumented_components,
+    "documented": check_projects_documented,
+    "modules": check_duplicate_modules,
+    "tracked": check_tracked_units,
+    "activity": check_activity_index,
+    "production": check_production_personas,
+    "recorded": check_work_is_recorded,
+    "self-contradiction": check_milestone_says_shipped,
+    "framework": check_framework_in_step,
+    "root-dirs": check_root_dirs,
+    "sealed": check_sealed_tokens,
+    "operator-login": check_operator_login,
+}
+
+
+def main() -> int:
+    show_all = "--all" in sys.argv
+    if "--list" in sys.argv:
+        print("checks: " + " ".join(sorted(CHECKS)))
+        return 0
+
+    selected = list(CHECKS.values())
+    if "--only" in sys.argv:
+        i = sys.argv.index("--only")
+        name = sys.argv[i + 1] if i + 1 < len(sys.argv) else ""
+        if name not in CHECKS:
+            # Refusing BY NAME rather than silently sweeping everything. A typo that quietly ran the
+            # full set would report drift the caller never asked about and read as an answer to the
+            # question they did ask.
+            print(f"moses-drift: no check named '{name}'. Have: {' '.join(sorted(CHECKS))}",
+                  file=sys.stderr)
+            return 2
+        selected = [CHECKS[name]]
+        show_all = True      # one check asked for by name should report agreement, not silence
+
+    for fn in selected:
+        try:
+            fn()
+        except Exception as e:                                    # noqa: BLE001
+            blind(fn.__name__, f"the check itself failed: {type(e).__name__}: {e}")
+
+    if DRIFT:
+        print("DRIFT — what Moses declares is not what is running:")
+        for what, detail in DRIFT:
+            fix = OFFERS.get(what)
+            print(f"  ✗ {what}\n      {detail}" + (f"\n      {fix_line(fix)}" if fix else ""))
+    if BLIND:
+        print("\nCOULD NOT CHECK — this is not the same as agreement:")
+        for what, why in BLIND:
+            print(f"  ? {what} — {why}")
+    if show_all and AGREED:
+        print("\nagreed:")
+        for a in AGREED:
+            print(f"  ✓ {a}")
+    if not DRIFT and not BLIND:
+        n = len(AGREED)
+        print(f"no drift: {n} check{'' if n == 1 else 's'}, declared matches actual")
+    return 1 if DRIFT else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
