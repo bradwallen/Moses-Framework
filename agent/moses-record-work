@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""moses-record-work — copy each project's new commits into its registry entry, hourly.
+
+    moses-record-work              record, and say what was recorded
+    moses-record-work --dry-run    say what would be recorded; change nothing
+
+WHY (2026-12-02): the morning drift listed four projects whose code had moved for days without the
+registry hearing about it. Every one of those commits came from a session that did the work and
+never filed it. The operator: "blatant disregard for Commandment #1." The registry was only as current as
+the last session that REMEMBERED to update it, and the drift check could only complain about that
+the next morning.
+
+So the thing that cannot be forgotten — the commits — is copied in by a timer, and no session has
+to remember anything. Recording changes the entry, projects.save() stamps it, and moses-drift's
+"code moved, the registry did not" line now means one thing only: THIS has stopped working.
+
+Runs as the OPERATOR, not as Moses: Moses's account cannot read the operator's home, and the
+operator's account cannot write the registry. Writes go through Moses's MCP project tools with the
+operator key, the same door moses-project uses (imported from it, not copied).
+
+Exit 0 when every repo was read and every change landed; 1 when anything could not be — printed
+per project, never silently skipped.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+_spec = importlib.util.spec_from_loader(
+    "moses_project_cli", importlib.machinery.SourceFileLoader("moses_project_cli", str(HERE / "moses-project")))
+cli = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(cli)
+projects = cli.projects
+
+SEED = 5  # a project with nothing recorded yet starts from its newest few commits
+
+
+def git_log(repo: str, *args: str) -> list[dict]:
+    out = subprocess.run(["git", "-C", repo, "log", "--format=%H%x09%cI%x09%s", *args],
+                         capture_output=True, text=True, timeout=30)
+    if out.returncode != 0:
+        raise RuntimeError(out.stderr.strip()[:200] or f"git log exited {out.returncode}")
+    commits = []
+    for line in out.stdout.splitlines():
+        sha, at, subject = (line.split("\t", 2) + ["", ""])[:3]
+        if sha:
+            # ISO without the offset: the registry's own stamps are local naive times, and
+            # moses-drift compares them against the commit's local time.
+            commits.append({"sha": sha, "at": at[:19], "subject": subject})
+    return commits
+
+
+def new_commits(proj: dict) -> list[dict]:
+    """Commits on the checkout's HEAD that the entry has not recorded, newest first."""
+    repo = proj["repo"]
+    have = [w.get("sha", "") for w in proj.get("work") or []]
+    if have:
+        known = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", have[0], "HEAD"],
+                               capture_output=True, timeout=15).returncode == 0
+        if known:
+            return git_log(repo, f"-{projects.WORK_KEEP}", f"{have[0]}..HEAD")
+    # Nothing recorded yet, or history was rewritten under the last one: start from the newest few.
+    # record_work skips any it already holds, so overlap is harmless.
+    return git_log(repo, f"-{SEED}")
+
+
+def main(argv: list[str]) -> int:
+    dry = "--dry-run" in argv
+    reg = json.loads(Path(projects.REGISTRY).read_text(encoding="utf-8"))
+    bad = 0
+    for proj in reg.get("projects", []):
+        repo = proj.get("repo")
+        if not repo:
+            continue
+        pid = proj["id"]
+        if not (Path(repo) / ".git").exists():
+            # A repo this account cannot even see (one Moses keeps in his own home) is a standing
+            # blind spot that moses-drift already reports every morning as "could not check".
+            # Failing the unit for it every hour would make a failed unit mean nothing.
+            visible = Path(repo).parent.exists()
+            print(f"? {pid}: {repo} is not a git checkout{'' if visible else ' this account can see'} — not recorded")
+            bad += visible
+            continue
+        try:
+            commits = new_commits(proj)
+        except (OSError, subprocess.SubprocessError, RuntimeError) as e:
+            print(f"? {pid}: could not read {repo} ({e}) — not recorded")
+            bad += 1
+            continue
+        if not commits:
+            continue
+        if dry:
+            print(f"would record {len(commits)} for {pid}, newest: {commits[0]['subject'][:70]}")
+            continue
+        try:
+            print(cli._write(lambda: projects.record_work(pid, commits), "project_record_work",
+                             {"project": pid, "commits": commits}))
+        except projects.ProjectError as e:
+            print(f"✗ {pid}: {e}")
+            bad += 1
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

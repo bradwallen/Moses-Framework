@@ -1,0 +1,10 @@
+[Unit]
+Description=Record project commits in the registry, hourly and before the 07:50 drift check
+
+[Timer]
+# :45 past each hour, so 07:45 lands before the 07:50 drift run that checks this worked.
+OnCalendar=*-*-* *:45:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -890,6 +890,20 @@ def project_update(project: str, field: str, value: str) -> str:
 
 
 @server.tool(
+    description="Record a project's new git commits in its registry entry (`work`, newest first). "
+                "Called hourly by agent/moses-record-work from the operator's account, which can "
+                "read the repos; not for conversation. `commits` is a list of {sha, at (ISO time), "
+                "subject}; ones already recorded are skipped."
+)
+def project_record_work(project: str, commits: list[dict]) -> str:
+    try:
+        import projects
+        return projects.record_work(project, commits)
+    except Exception as e:
+        return f"Could not record it: {e}"
+
+
+@server.tool(
     description="Promote a project's idea to a milestone, once it is actually being committed to. "
                 "`item` is its code (e.g. V14), which names the project too, so `project` can be "
                 "left out; a position number still works with a project. It keeps its code and its "

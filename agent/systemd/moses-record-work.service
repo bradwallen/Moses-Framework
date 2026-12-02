@@ -1,0 +1,9 @@
+[Unit]
+Description=Moses — copy each project's new commits into the registry
+
+[Service]
+Type=oneshot
+Environment=XDG_RUNTIME_DIR=/run/user/%U
+ExecStart=%h/Projects/moses/agent/moses-record-work
+# A repo it could not read is exit 1 and shows as failed. moses-drift is the watcher: an entry
+# older than its newest commit by 12 hours means this has stopped working.

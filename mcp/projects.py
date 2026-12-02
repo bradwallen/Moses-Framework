@@ -466,6 +466,12 @@ def dashboard() -> str:
                 out.append(f"       {DEMAND_LABEL[f]}: {(p.get(f) or '').strip() or '— unanswered —'}")
         if p.get("next"):
             out.append(f"       next: {p['next']}")
+        # What actually shipped, from the commits themselves (record_work). Shown beside the
+        # hand-written phase because that text can be weeks stale while this cannot.
+        work = p.get("work") or []
+        if work:
+            w = work[0]
+            out.append(f"       latest commit: {w.get('at','')[:10]} {w.get('subject','')[:80]}")
         for b in p.get("blockers") or []:
             out.append(f"       BLOCKED: {b}")
         # The unfinished milestones are the actionable part; the finished ones are just history.
@@ -568,6 +574,51 @@ def add(name: str, rank: int | None = None, scope: str = "", status: str = "park
     # Read from the entry, not from the list: save() re-sorts, so d["projects"][-1] is whichever
     # project sorts last — which reported the wrong stage back to whoever just added one.
     return f"Added '{name}' as #{rank} ({entry['stage']}, {status}). id: {pid}"
+
+
+# ── Work: what the commits say happened, recorded without anyone remembering ──
+#
+# WHY (2026-12-02): the morning drift listed four projects whose code had moved for days while their
+# entries had not — the host rename, the product folder move, the framework sync and the product 1.13.6
+# were all committed from sessions that never told the registry. Commandment I. The registry was
+# only ever as current as the last session that remembered to update it, and "remember to" is the
+# failure moses-drift was built to catch, not to prevent.
+#
+# agent/moses-record-work reads each declared repo (the operator's account can; Moses's cannot) and
+# sends the new commits here, hourly. Recording them changes the entry, so save() stamps last_change
+# by its usual diff — which means the drift recency check now fires only when the RECORDER is broken.
+WORK_KEEP = 15
+_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+
+
+def record_work(pid: str, commits: list) -> str:
+    """Add commits (newest first: {sha, at, subject}) to a project's `work`, skipping any it has."""
+    if not isinstance(commits, list):
+        raise ProjectError("commits must be a list of {sha, at, subject}")
+    clean = []
+    for c in commits:
+        if not isinstance(c, dict):
+            raise ProjectError("each commit must be {sha, at, subject}")
+        sha = str(c.get("sha", "")).strip().lower()
+        at = str(c.get("at", "")).strip()
+        subject = " ".join(str(c.get("subject", "")).split())[:200]
+        if not _SHA_RE.match(sha):
+            raise ProjectError(f"not a commit hash: {sha!r}")
+        try:
+            _dt.datetime.fromisoformat(at)
+        except ValueError:
+            raise ProjectError(f"not an ISO time: {at!r}")
+        clean.append({"sha": sha[:12], "at": at, "subject": subject})
+    d = load()
+    p = find(d, pid)
+    have = {w.get("sha") for w in p.get("work") or []}
+    new = [c for c in clean if c["sha"] not in have]
+    if not new:
+        return f"{p['name']}: nothing new to record"
+    merged = sorted(new + list(p.get("work") or []), key=lambda w: w.get("at", ""), reverse=True)
+    p["work"] = merged[:WORK_KEEP]
+    save(d)
+    return f"{p['name']}: recorded {len(new)} commit(s), newest {new[0]['sha'][:7]} {new[0]['subject'][:60]}"
 
 
 def update(pid: str, field: str, value: str) -> str:
