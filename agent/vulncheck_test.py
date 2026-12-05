@@ -144,6 +144,32 @@ def suite(verbose):
     text = vc.render({**base, "python": [dict(running, findings=[])]})
     check("a clean venv is said as checked", "Python packages in 1 venv(s), 1 of them running" in text, text)
 
+    # 6. Time zone rules (2026-12-04): Cuba's 2026f change, while the newest Node still carried 2026e.
+    news = vc.tz_news(TZ_NEWS)
+    check("IANA's notes give each release's future clock changes, and nothing for a release without any",
+          [n["release"] for n in news] == ["2026f", "2026e", "2026d"] and news[0]["future"].startswith("Cuba will not fall back")
+          and news[1]["future"] == "" and "Moldova" in news[2]["future"], news)
+    v = vc.tz_verdict({"tz": "2026e", "tzReviewed": "2026e"}, "2026f", news)
+    check("a newer release that changes clocks and nobody reviewed needs a person", v["state"] == "review"
+          and [u["release"] for u in v["unreviewed"]] == ["2026f"], v)
+    text = vc.render({**base, "tz": v, "app_name": "the shop"})
+    check("the post counts it, names both releases and quotes the change",
+          "1 thing(s) need fixing" in text and "2026e" in text and "2026f" in text and "Cuba will not fall back" in text, text)
+    v = vc.tz_verdict({"tz": "2026e", "tzReviewed": "2026f", "tzHeld": ["America/Havana"]}, "2026f", news)
+    text = vc.render({**base, "tz": v, "app_name": "the shop"})
+    check("once reviewed it is mentioned with what the app holds back, not counted",
+          v["state"] == "behind" and "all clear" in text and "America/Havana" in text, (v, text))
+    v = vc.tz_verdict({"tz": "2026d", "tzReviewed": "2026d"}, "2026e", news)
+    check("a newer release that changes no future clock is not a finding", v["state"] == "behind", v)
+    v = vc.tz_verdict({"tz": "2026f"}, "2026f", news)
+    check("an app on IANA's newest is said as checked",
+          v["state"] == "ok" and "time zone rules (2026f" in vc.render({**base, "tz": v}), v)
+    check("a version that can't be read is unknown, never fine",
+          vc.tz_verdict({"tz": None}, "2026f", news)["state"] == "unknown"
+          and vc.tz_verdict({"tz": "2026e"}, "<html>", news)["state"] == "unknown")
+    check("release order follows IANA's numbering", vc._tzv("2026e") < vc._tzv("2026f") < vc._tzv("2026z")
+          < vc._tzv("2026aa") < vc._tzv("2027a"))
+
     fake = {"running_venvs": lambda: {"/home/agent/venv": {"who": "agent", "runs": ["mcp_server.py"]},
                                       "/home/op/venv": {"who": "op", "runs": ["app.py"]}},
             "project_venvs": lambda: ["/home/op/venv", "/home/op/proj/.venv"],
@@ -177,7 +203,40 @@ def suite(verbose):
     return passed, failed
 
 
-_real = {k: getattr(vc, k) for k in ("node_verdict", "apt_findings", "summarize_audit", "render", "INTERNET_FACING",
+TZ_NEWS = """News for the tz database
+
+Release 2026f - 2026-10-27 23:16:49 -0700
+
+  Briefly:
+    Cuba will not fall back 2026-11-01; stays on -04 through 2027-11-07.
+
+  Changes to future timestamps
+
+    Cuba will not fall back to -05 on 2026-11-01 and instead plans to
+    maintain -04 through 2027-11-07.
+
+  Changes to past timestamps
+
+    In 1965 Brazil ended DST on 03-31 at 24:00 not 00:00.
+
+Release 2026e - 2026-09-01 10:00:00 -0700
+
+  Briefly:
+    Code changes only.
+
+  Changes to code
+
+    zic is faster.
+
+Release 2026d - 2026-07-01 10:00:00 -0700
+
+  Changes to future timestamps
+
+    Moldova moves its transitions.
+"""
+
+
+_real = {k: getattr(vc, k) for k in ("tz_verdict", "tz_news", "node_verdict", "apt_findings", "summarize_audit", "render", "INTERNET_FACING",
                                      "section", "summarize_osv", "collect_python")}
 
 
@@ -199,6 +258,17 @@ def _prod_ignored(r):
 
 
 MUTANTS = [
+    ("unreviewed tz change ignored", "tz_verdict",
+     lambda app, latest, news: {**_real["tz_verdict"](app, latest, news), "state": "behind", "unreviewed": []},
+     "a newer release that changes clocks and nobody reviewed needs a person"),
+    ("tz change dropped from the post", "render", lambda r: _real["render"]({**r, "tz": None}),
+     "the post counts it, names both releases and quotes the change"),
+    ("unreadable tz version read as fine", "tz_verdict",
+     lambda app, latest, news: {**_real["tz_verdict"](app, latest, news), "state": "ok"},
+     "a version that can't be read is unknown, never fine"),
+    ("future changes not read from the notes", "tz_news",
+     lambda text: [{**n, "future": ""} for n in _real["tz_news"](text)],
+     "IANA's notes give each release's future clock changes, and nothing for a release without any"),
     ("security flag ignored", "node_verdict", _no_security_check,
      "a Node behind its line's security release is vulnerable, and the fix is the line's latest"),
     ("end of life ignored", "node_verdict", _no_eol, "a line past end of life is dead even when it is that line's latest"),

@@ -33,6 +33,12 @@ WHAT IT CHECKS, and where each answer comes from — never from memory:
      venvs, which this account cannot read, come from its own pyenvs.json (moses-pull writes it).
      WHY: Peer raised a Starlette bug on CISA's exploited list that every Python MCP server inherits.
      The server was patched, but only by luck: nothing here looked at Python at all.
+  6. TIME ZONE RULES (2026-12-04): the time zone database the deployed app runs on (/api/state app.tz)
+     against IANA's newest release, and IANA's own release notes for every release in between. A release
+     that changes future clocks is flagged until the app marks it reviewed (app.tzReviewed); app.tzHeld
+     lists the zones the app holds back meanwhile. WHY: governments change their clock rules with little
+     notice, and Node can carry an IANA release weeks after it ships. In between, any time an app works
+     out for that zone is an hour off, with nothing saying so (Cuba's 2026f change, 2026-12-04).
 
 A check that could not run is SAID, by name, never read as "nothing found" — commandment 3. The report is
 posted every week, all clear included, so a week with no post is itself a signal.
@@ -58,6 +64,8 @@ import persona as _persona  # noqa: E402
 UA = "moses-vulncheck/1 (+operator's own machine)"   # Cloudflare refuses Python's default agent
 NODE_INDEX = "https://nodejs.org/dist/index.json"
 NODE_SCHEDULE = "https://raw.githubusercontent.com/nodejs/Release/main/schedule.json"
+TZ_VERSION = "https://data.iana.org/time-zones/tzdb/version"
+TZ_NEWS = "https://data.iana.org/time-zones/tzdb/NEWS"
 CODE_SERVER_LATEST = "https://api.github.com/repos/coder/code-server/releases/latest"
 OSV_BATCH = "https://api.osv.dev/v1/querybatch"
 OSV_VULN = "https://api.osv.dev/v1/vulns/"
@@ -219,6 +227,55 @@ def python_groups(findings: list[dict]) -> list[dict]:
     return out
 
 
+def _tzv(s) -> tuple | None:
+    """IANA release order: 2026e < 2026f < 2026z < 2026aa < 2027a. None for anything else."""
+    m = re.fullmatch(r"(\d{4})([a-z]+)", str(s or "").strip())
+    return (int(m.group(1)), len(m.group(2)), m.group(2)) if m else None
+
+
+def tz_news(text: str) -> list[dict]:
+    """Each release in IANA's NEWS, newest first, with its "Changes to future timestamps" as one string
+    ("" when the release changes no future clock)."""
+    out, cur, section, buf = [], None, None, []
+    def close():
+        if cur is not None and section == "future":
+            cur["future"] = " ".join(" ".join(buf).split())
+    for line in text.splitlines():
+        m = re.match(r"^Release (\S+) - ", line)
+        if m:
+            close()
+            cur, section, buf = {"release": m.group(1), "future": ""}, None, []
+            out.append(cur)
+            continue
+        if cur is None:
+            continue
+        h = re.match(r"^  (\S.*)$", line)
+        if h and not line.startswith("    "):
+            close()
+            section, buf = ("future" if h.group(1).strip() == "Changes to future timestamps" else "other"), []
+        elif section == "future" and line.strip():
+            buf.append(line.strip())
+    close()
+    return out
+
+
+def tz_verdict(app: dict, latest: str, news: list[dict]) -> dict:
+    """Is the app's time zone database behind IANA, and does anything in between still need a person?
+    review = a newer release changes future clocks and the app has not marked it reviewed;
+    behind = newer releases exist but each was reviewed or changes no future clock; ok; unknown."""
+    have, reviewed = app.get("tz"), app.get("tzReviewed")
+    held = list(app.get("tzHeld") or [])
+    base = {"have": have, "latest": latest, "held": held, "unreviewed": [], "newer": []}
+    if not _tzv(have) or not _tzv(latest):
+        return {**base, "state": "unknown"}
+    if _tzv(have) >= _tzv(latest):
+        return {**base, "state": "ok"}
+    newer = [n for n in news if _tzv(n["release"]) and _tzv(have) < _tzv(n["release"]) <= _tzv(latest)]
+    mark = max(_tzv(have), _tzv(reviewed) or _tzv(have))
+    unreviewed = [n for n in newer if n["future"] and _tzv(n["release"]) > mark]
+    return {**base, "newer": newer, "unreviewed": unreviewed, "state": "review" if unreviewed else "behind"}
+
+
 def render(r: dict) -> str:
     """The Slack post. Findings first, each with what fixes it; could-not-check said by name."""
     lines, n = [], 0
@@ -260,6 +317,17 @@ def render(r: dict) -> str:
             lines.append(f"{icon} *Python: {env['label']}* runs known vulnerabilities in {len(groups)} package(s): {what}{more}")
         else:
             lines.append(f"🟡 *Python: {env['label']}* (not running) has known vulnerabilities in {len(groups)} package(s): {what}{more}")
+    tz = r.get("tz")
+    if tz and tz["state"] == "review":
+        n += 1
+        what = " ".join(f"{u['release']}: {u['future']}" for u in tz["unreviewed"])
+        lines.append(f"🟠 *Time zone rules changed*: {r.get('app_name', 'the app')} runs time zone database "
+                     f"{tz['have']}, IANA's newest is {tz['latest']}, and nobody has reviewed its clock changes. {what} "
+                     f"→ hold back any place the app uses until its runtime has {tz['latest']}, then mark it reviewed")
+    elif tz and tz["state"] == "behind":
+        held = ", ".join(tz["held"]) if tz["held"] else "nothing"
+        lines.append(f"🟡 *Time zones*: {r.get('app_name', 'the app')} runs {tz['have']}, IANA has {tz['latest']} "
+                     f"(reviewed; holding back {held} until its runtime catches up)")
     cs = r.get("code_server")
     if cs and cs["state"] == "behind":
         lines.append(f"🟡 *code-server* is behind: {cs['why']} (it bundles its own Node)")
@@ -279,6 +347,8 @@ def render(r: dict) -> str:
         fine.append("system updates")
     if cs and cs["state"] == "ok":
         fine.append("code-server")
+    if tz and tz["state"] == "ok":
+        fine.append(f"time zone rules ({tz['have']}, IANA's newest)")
     py_ok = [e for e in r.get("python", []) if not e["findings"]]
     if py_ok:
         fine.append(f"Python packages in {len(py_ok)} venv(s), {sum(e['running'] for e in py_ok)} of them running")
@@ -325,8 +395,8 @@ def node_binaries() -> list[tuple[str, str]]:
     return out
 
 
-def app_node() -> tuple[str, str]:
-    """(version, why-not) for the Node the deployed app runs, from its /api/state (app.node)."""
+def app_state() -> tuple[dict, str]:
+    """(the app section of the deployed app's /api/state, why-not)."""
     env = {}
     try:
         for line in APP_ENV.read_text().splitlines():
@@ -334,14 +404,21 @@ def app_node() -> tuple[str, str]:
             if m:
                 env[m.group(1)] = m.group(2).strip().strip('"').strip("'")
     except OSError:
-        return "", f"{APP_NAME} — no {APP_ENV.name} to read its address from"
+        return {}, f"{APP_NAME} — no {APP_ENV.name} to read its address from"
     url, secret = env.get("MOSES_APP_URL") or env.get("PRODUCT_APP_URL", ""), env.get("CRON_SECRET", "")
     if not url or not secret:
-        return "", f"{APP_NAME} — {APP_ENV.name} lacks MOSES_APP_URL (or PRODUCT_APP_URL) or CRON_SECRET"
+        return {}, f"{APP_NAME} — {APP_ENV.name} lacks MOSES_APP_URL (or PRODUCT_APP_URL) or CRON_SECRET"
     try:
         app = _get_json(f"{url.rstrip('/')}/api/state", {"Authorization": f"Bearer {secret}"}).get("app") or {}
     except Exception as e:  # noqa: BLE001
-        return "", f"{APP_NAME} — /api/state did not answer ({type(e).__name__})"
+        return {}, f"{APP_NAME} — /api/state did not answer ({type(e).__name__})"
+    return app, ""
+
+
+def app_node(app: dict, why: str) -> tuple[str, str]:
+    """(version, why-not) for the Node the deployed app runs, from its /api/state (app.node)."""
+    if why:
+        return "", why
     if not app.get("node"):
         return "", f"{APP_NAME} — /api/state does not report app.node"
     return str(app["node"]), ""
@@ -349,7 +426,10 @@ def app_node() -> tuple[str, str]:
 
 def projects_with_lockfiles() -> list[Path]:
     try:
-        return sorted(d for d in PROJECTS.iterdir() if (d / ".git").is_dir() and (d / "package-lock.json").is_file())
+        # A symlink is another name for a project already listed (a renamed folder's old name was audited
+        # and reported twice, 2026-12-04), so only real folders count.
+        return sorted(d for d in PROJECTS.iterdir()
+                      if not d.is_symlink() and (d / ".git").is_dir() and (d / "package-lock.json").is_file())
     except OSError:
         return []
 
@@ -513,7 +593,8 @@ def collect(today: dt.date) -> dict:
         index = schedule = None
         blind.append(f"Node.js advisories (nodejs.org did not answer: {type(e).__name__})")
     found = [(where, _run([path, "-v"], timeout=20)[1].strip()) for where, path in node_binaries()]
-    vv, why = app_node()
+    app, app_why = app_state()
+    vv, why = app_node(app, app_why)
     if vv:
         found.append((f"{APP_NAME} in production", vv))
     elif why:
@@ -553,6 +634,26 @@ def collect(today: dt.date) -> dict:
     # 5. Python packages, as installed in each venv.
     r["python"], why = collect_python(dt.datetime.now().timestamp())
     blind.extend(why)
+
+    # 6. Time zone rules the deployed app runs on (its Node's database) against IANA's newest.
+    r["app_name"] = APP_NAME
+    if app_why:
+        pass   # already said under check 1
+    elif not app.get("tz"):
+        blind.append(f"{APP_NAME} time zone rules (/api/state does not report app.tz)")
+    else:
+        try:
+            req = urllib.request.Request(TZ_VERSION, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                latest = resp.read().decode().strip()
+            req = urllib.request.Request(TZ_NEWS, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                news = tz_news(resp.read().decode("utf-8", "replace"))
+            r["tz"] = tz_verdict(app, latest, news)
+            if r["tz"]["state"] == "unknown":
+                blind.append(f"{APP_NAME} time zone rules (could not read the version: app {app.get('tz')!r}, IANA {latest!r})")
+        except Exception as e:  # noqa: BLE001
+            blind.append(f"{APP_NAME} time zone rules (IANA did not answer: {type(e).__name__})")
     return r
 
 
